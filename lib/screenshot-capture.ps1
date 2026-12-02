@@ -1022,6 +1022,12 @@ function Get-ResultViewContent {
     if ($sourceLanguage -ne 'en') { $translationEn = '' }
     $explanation = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'explanation')
     $words = @(Get-ResultArrayProperty -InputObject $structured -Name 'words')
+    $lookupWords = @(Get-ResultArrayProperty -InputObject $structured -Name 'lookupWords')
+    $lookupSegments = @(
+        ConvertTo-ResultLookupSegments `
+            -Entries @(Get-ResultArrayProperty -InputObject $structured -Name 'lookupSegments') `
+            -Text $recognizedText
+    )
     $grammar = @(Get-ResultArrayProperty -InputObject $structured -Name 'grammar')
     $collocations = @(Get-ResultArrayProperty -InputObject $structured -Name 'collocations')
     $pitfalls = @(Get-ResultArrayProperty -InputObject $structured -Name 'pitfalls')
@@ -1030,6 +1036,13 @@ function Get-ResultViewContent {
     $rootText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'text')
     $fallbackText = Get-FirstDisplayText -Values @($structuredMarkdown, $rootMarkdown, $rootText)
     $wordLookupData = Get-WordLookupData -Entries $words
+    $lookupWordData = Get-WordLookupData -Entries $lookupWords -MaximumEntries 200
+    $combinedLookup = $wordLookupData.Lookup.Clone()
+    foreach ($key in $lookupWordData.Lookup.Keys) {
+        if (-not $combinedLookup.ContainsKey($key)) {
+            $combinedLookup[$key] = $lookupWordData.Lookup[$key]
+        }
+    }
 
     $wordsText = ConvertTo-WordCardText -Entries @($wordLookupData.Entries)
     $grammarText = ConvertTo-GrammarCardText -Grammar $grammar -Collocations $collocations `
@@ -1092,15 +1105,19 @@ function Get-ResultViewContent {
 
     return [pscustomobject]@{
         SourceType        = $sourceType
+        SourceLanguage    = $sourceLanguage
         SourceTypeLabel   = $sourceTypeLabel
         MainCaption       = $mainCaption
         MainText          = $mainText.Trim()
         OriginalText      = $originalText.Trim()
         WordsText         = $wordsText
         WordEntries       = @($wordLookupData.Entries)
-        WordLookup        = $wordLookupData.Lookup
+        LookupSegments    = @($lookupSegments)
+        WordLookup        = $combinedLookup
         GrammarText       = $grammarText
         WordEntryCount    = $wordLookupData.Count
+        LookupEntryCount  = $lookupWordData.Count
+        LookupSegmentCount = $lookupSegments.Count
         GrammarEntryCount = if (-not [string]::IsNullOrWhiteSpace($explanation)) {
             1
         } else {
@@ -1525,13 +1542,17 @@ function ConvertTo-WordLookupKey {
 }
 
 function Get-WordLookupData {
-    param([object[]]$Entries)
+    param(
+        [object[]]$Entries,
+        [ValidateRange(1, 500)]
+        [int]$MaximumEntries = 60
+    )
 
     $items = New-Object System.Collections.Generic.List[object]
     $lookup = @{}
     $seen = @{}
     foreach ($entry in @($Entries)) {
-        if ($items.Count -ge 60 -or $null -eq $entry) { break }
+        if ($items.Count -ge $MaximumEntries -or $null -eq $entry) { break }
         if ($entry -is [string] -or $entry -is [ValueType]) {
             $word = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 300
             $phonetic = ''
@@ -1651,15 +1672,127 @@ function Set-ResultWordSources {
     )
 }
 
+function ConvertTo-ResultLookupSegments {
+    param([object[]]$Entries = @(), [string]$Text = '')
+
+    $segments = New-Object System.Collections.Generic.List[object]
+    if ([string]::IsNullOrEmpty($Text)) { return $segments.ToArray() }
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $segmentText = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'text'
+        ) -MaximumLength 64
+        $kind = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'kind'
+        ) -MaximumLength 20
+        if ($kind -ne 'dictionary') { $kind = 'fallback' }
+        $start = -1
+        $end = -1
+        try {
+            $start = [int](Get-ObjectProperty -InputObject $entry -Name 'start')
+            $end = [int](Get-ObjectProperty -InputObject $entry -Name 'end')
+        } catch {
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace($segmentText) -or $start -lt 0 -or
+            $end -le $start -or $end -gt $Text.Length) {
+            continue
+        }
+        $slice = $Text.Substring($start, $end - $start)
+        if (-not [string]::Equals($slice, $segmentText, [StringComparison]::Ordinal)) {
+            continue
+        }
+        [void]$segments.Add([pscustomobject]@{
+            Text = $segmentText
+            Start = $start
+            End = $end
+            Kind = $kind
+        })
+    }
+    return $segments.ToArray()
+}
+
+function Get-TextElementAtCharacterIndex {
+    param([string]$Text, [int]$CharacterIndex)
+
+    if ([string]::IsNullOrEmpty($Text) -or $CharacterIndex -lt 0 -or
+        $CharacterIndex -ge $Text.Length) {
+        return ''
+    }
+    $starts = [System.Globalization.StringInfo]::ParseCombiningCharacters($Text)
+    for ($position = 0; $position -lt $starts.Length; $position++) {
+        $start = [int]$starts[$position]
+        $end = if ($position + 1 -lt $starts.Length) {
+            [int]$starts[$position + 1]
+        } else {
+            $Text.Length
+        }
+        if ($CharacterIndex -ge $start -and $CharacterIndex -lt $end) {
+            return $Text.Substring($start, $end - $start)
+        }
+    }
+    return ''
+}
+
+function Get-JapaneseLookupSegmentAtCharacterIndex {
+    param([object[]]$Segments = @(), [int]$CharacterIndex)
+
+    $matches = @(
+        @($Segments) |
+            Where-Object {
+                $null -ne $_ -and
+                $CharacterIndex -ge [int]$_.Start -and
+                $CharacterIndex -lt [int]$_.End
+            }
+    )
+    if ($matches.Count -eq 0) { return $null }
+
+    $dictionaryMatches = @(
+        $matches |
+            Where-Object { [string]$_.Kind -eq 'dictionary' }
+    )
+    $preferredMatches = if ($dictionaryMatches.Count -gt 0) {
+        $dictionaryMatches
+    } else {
+        $matches
+    }
+    $ordered = @(
+        $preferredMatches |
+            Sort-Object `
+                @{
+                    Expression = {
+                        (([int]$_.End - [int]$_.Start) * 3) -
+                            ($CharacterIndex - [int]$_.Start)
+                    }
+                    Descending = $true
+                },
+                @{ Expression = { ([int]$_.End - [int]$_.Start) }; Descending = $true }
+    )
+    return $ordered[0]
+}
+
 function Get-WordAtCharacterIndex {
     param(
         [System.Windows.Forms.RichTextBox]$TextBox,
         [int]$CharacterIndex,
-        [object[]]$KnownWords = @()
+        [object[]]$KnownWords = @(),
+        [object[]]$Segments = @(),
+        [string]$Language = 'unknown'
     )
     if ($null -eq $TextBox -or $TextBox.TextLength -eq 0 -or $CharacterIndex -lt 0) { return '' }
     $text = $TextBox.Text
     $index = [Math]::Min($CharacterIndex, $text.Length - 1)
+    if ($Language -eq 'ja') {
+        $segment = Get-JapaneseLookupSegmentAtCharacterIndex `
+            -Segments $Segments -CharacterIndex $index
+        if ($null -ne $segment) { return [string]$segment.Text }
+        $textElement = Get-TextElementAtCharacterIndex -Text $text -CharacterIndex $index
+        if (-not [string]::IsNullOrWhiteSpace($textElement) -and
+            $textElement -match '[\p{L}\p{N}]') {
+            return $textElement
+        }
+        return ''
+    }
     $candidateWords = @(
         @($KnownWords) |
             Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Word) } |
@@ -2684,7 +2817,7 @@ function Show-ResultBubble {
     $fontIncreaseButton.Bounds = [System.Drawing.Rectangle]::new(176, 106, 36, 26)
     $interactionSettingsPanel.Controls.Add($fontIncreaseButton)
 
-    $originalBody = [System.Windows.Forms.RichTextBox]::new()
+    $originalBody = [DshCapture.ResultOriginalTextBox]::new()
     $originalBody.Name = 'ResultOriginalBody'
     $originalBody.AccessibleName = '识别原文'
     $originalBody.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -2694,6 +2827,7 @@ function Show-ResultBubble {
     $originalBody.ForeColor = $palette.Text
     $originalBody.Font = [System.Drawing.Font]::new('Segoe UI', 10)
     $originalBody.WordWrap = $true
+    $originalBody.AutoWordSelection = $false
     $originalBody.DetectUrls = $false
     $originalBody.ScrollBars = [System.Windows.Forms.RichTextBoxScrollBars]::None
     $originalBody.HideSelection = $false
@@ -2884,12 +3018,15 @@ function Show-ResultBubble {
         ActivePane          = 'translation'
         WordCard            = $null
         WordEntries         = @()
+        LookupSegments      = @()
+        SourceLanguage      = 'unknown'
         WordLookup          = @{}
         DictionaryLookupReady = $false
         LastHoverWord       = ''
         LastSelectionKey    = ''
         PendingHoverWord    = ''
         PendingSelectionText = ''
+        PendingDoubleClickSegment = $null
         LookupTimer         = [System.Windows.Forms.Timer]::new()
         ResizeLogTimer      = [System.Windows.Forms.Timer]::new()
         UserMoved           = $false
@@ -3018,6 +3155,7 @@ function Show-ResultBubble {
     }.GetNewClosure())
 
     $form.Tag = $state
+    $originalBody.Tag = $state
     $script:ResultWindows[$Id] = $form
 
     $originalBody.Add_MouseDown({
@@ -3025,6 +3163,7 @@ function Show-ResultBubble {
         $state.LookupTimer.Stop()
         $state.PendingHoverWord = ''
         $state.PendingSelectionText = ''
+        $state.PendingDoubleClickSegment = $null
     }.GetNewClosure())
 
     $originalBody.Add_MouseMove({
@@ -3036,7 +3175,10 @@ function Show-ResultBubble {
         $clientPoint = $sender.PointToClient([System.Windows.Forms.Cursor]::Position)
         $characterIndex = $sender.GetCharIndexFromPosition($clientPoint)
         $hoveredWord = Get-WordAtCharacterIndex -TextBox $sender `
-            -CharacterIndex $characterIndex -KnownWords @($state.WordEntries)
+            -CharacterIndex $characterIndex `
+            -KnownWords @($state.WordEntries) `
+            -Segments @($state.LookupSegments) `
+            -Language ([string]$state.SourceLanguage)
         if ([string]::IsNullOrWhiteSpace($hoveredWord) -or $hoveredWord -eq $state.LastHoverWord) {
             return
         }
@@ -3047,6 +3189,15 @@ function Show-ResultBubble {
         $state.PendingSelectionText = ''
         $state.LookupTimer.Stop()
         $state.LookupTimer.Start()
+    }.GetNewClosure())
+
+    $originalBody.Add_MouseLeave({
+        param($sender, $eventArgs)
+        $state.PendingHoverWord = ''
+        $state.LastHoverWord = ''
+        if ([string]::IsNullOrWhiteSpace([string]$state.PendingSelectionText)) {
+            $state.LookupTimer.Stop()
+        }
     }.GetNewClosure())
 
     $originalBody.Add_SelectionChanged({
@@ -3081,6 +3232,52 @@ function Show-ResultBubble {
         $state.PendingHoverWord = ''
         $state.LookupTimer.Stop()
         $state.LookupTimer.Start()
+    }.GetNewClosure())
+
+    $originalBody.Add_NativeDoubleClickCompleted({
+        param($sender, $eventArgs)
+        if ([string]$state.SourceLanguage -ne 'ja' -or
+            -not $state.SelectionLookupEnabled -or
+            $state.LookupSegments.Count -eq 0) {
+            return
+        }
+        $clientPoint = $sender.PointToClient([System.Windows.Forms.Cursor]::Position)
+        $characterIndex = $sender.GetCharIndexFromPosition($clientPoint)
+        $segment = Get-JapaneseLookupSegmentAtCharacterIndex `
+            -Segments @($state.LookupSegments) -CharacterIndex $characterIndex
+        if ($null -eq $segment) {
+            Write-Log -Level DEBUG -Message (
+                'Japanese double-click had no dictionary span at character {0}.' -f
+                $characterIndex
+            )
+            return
+        }
+        $state.PendingDoubleClickSegment = $segment
+        $applyLookupSelection = {
+            if ($sender.IsDisposed) { return }
+            $lookupState = $sender.Tag
+            $pendingSegment = $lookupState.PendingDoubleClickSegment
+            if ($null -eq $pendingSegment) { return }
+            $sender.SelectionStart = [int]$pendingSegment.Start
+            $sender.SelectionLength = [int]$pendingSegment.End - [int]$pendingSegment.Start
+            $selectedText = [string]$sender.SelectedText
+            if ([string]::IsNullOrWhiteSpace($selectedText)) { return }
+            $lookupState.PendingSelectionText = $selectedText
+            $lookupState.PendingHoverWord = ''
+            $lookupState.LookupTimer.Stop()
+            $lookupState.LookupTimer.Start()
+            Write-Log -Message (
+                'Japanese double-click corrected selection at {0}-{1} to {2}.' -f
+                $pendingSegment.Start, $pendingSegment.End, $selectedText
+            )
+        }.GetNewClosure()
+        try {
+            [void]$sender.BeginInvoke(
+                [System.Windows.Forms.MethodInvoker]$applyLookupSelection
+            )
+        } catch {
+            & $applyLookupSelection
+        }
     }.GetNewClosure())
 
     $originalBody.Add_MouseWheel({
@@ -3281,8 +3478,11 @@ function Update-ResultBubble {
         $state.LastSelectionKey = ''
         $state.PendingHoverWord = ''
         $state.PendingSelectionText = ''
+        $state.PendingDoubleClickSegment = $null
         $state.WordLookup = $view.WordLookup
         $state.WordEntries = @($view.WordEntries)
+        $state.LookupSegments = @($view.LookupSegments)
+        $state.SourceLanguage = [string]$view.SourceLanguage
         Set-ResultWordSources -ResultState $state -Entries $state.WordEntries
         $state.WordCard = $null
         Close-ResultSideCards -ResultState $state
@@ -3378,7 +3578,9 @@ function Update-ResultBubble {
         Apply-ResultInteractionSettings -ResultState $state
         $state.DictionaryLookupReady =
             (-not [string]::IsNullOrWhiteSpace($view.OriginalText)) -and
-            ($view.WordEntryCount -gt 0)
+            (([int]$view.WordEntryCount -gt 0) -or
+                ([int]$view.LookupEntryCount -gt 0) -or
+                ([int]$view.LookupSegmentCount -gt 0))
         if ($null -ne $form -and -not $form.IsDisposed) {
             Set-ResultWindowTopMost -Form $form
             $form.Activate()
@@ -3399,6 +3601,9 @@ function Update-ResultBubble {
         $state.LookupTimer.Stop()
         $state.PendingHoverWord = ''
         $state.PendingSelectionText = ''
+        $state.PendingDoubleClickSegment = $null
+        $state.LookupSegments = @()
+        $state.SourceLanguage = 'unknown'
         $state.WordCard = $null
         Close-ResultSideCards -ResultState $state
         $errorText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'error')
@@ -4025,6 +4230,45 @@ namespace DshCapture
             if (disposing && background != null)
             {
                 background.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public sealed class ResultOriginalTextBox : RichTextBox
+    {
+        private readonly Timer doubleClickTimer;
+
+        public event EventHandler NativeDoubleClickCompleted;
+
+        public ResultOriginalTextBox()
+        {
+            doubleClickTimer = new Timer();
+            doubleClickTimer.Interval = 90;
+            doubleClickTimer.Tick += delegate
+            {
+                doubleClickTimer.Stop();
+                EventHandler handler = NativeDoubleClickCompleted;
+                if (handler != null)
+                {
+                    handler(this, EventArgs.Empty);
+                }
+            };
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs eventArgs)
+        {
+            base.OnMouseDoubleClick(eventArgs);
+            doubleClickTimer.Stop();
+            doubleClickTimer.Start();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && doubleClickTimer != null)
+            {
+                doubleClickTimer.Stop();
+                doubleClickTimer.Dispose();
             }
             base.Dispose(disposing);
         }

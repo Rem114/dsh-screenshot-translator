@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Keep Japanese lookup ranges tied to word spans instead of expanding hover and double-click selections across a contiguous run of text.
+- Resolve segmented Japanese surfaces through local Yomitan dictionary forms, including stems such as `使` → `使う`.
+- Prefer complete dictionary-backed inflections such as `使わず` and verb stems such as `渡さ` over shorter kana suffix entries.
+- Capture the native WinForms double-click message directly and correct the selection after the control finishes its word-selection handling.
+- Clear stale hover lookups when the pointer leaves the pinned source text.
+
 ## 2026-12-02 — v1.0.1
 
 - Include the complete ECDICT MIT license text in the packed plugin.

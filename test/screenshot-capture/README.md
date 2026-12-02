@@ -170,7 +170,20 @@ There are no separate word or meaning forms to manage.
 
 ## Automatic smoke test
 
-Run the protocol, control-file, and restart test from Windows PowerShell 5.1:
+Run the lookup resolver regression test from Windows PowerShell 5.1:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\lookup.ps1
+```
+
+It loads the resolver functions from the helper and verifies that a Japanese
+character inside `使っている` resolves to one text element, a dictionary-backed
+negative form `使わず` takes priority over its shorter fallback segments, the
+verb stem `渡さ` wins over the kana suffix `さ`, an unsegmented Japanese fallback
+stays on one text element, and English word fallback remains unchanged.
+
+Run the protocol, control-file, and restart test:
 
 ```powershell
 powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
@@ -226,6 +239,8 @@ result, and verifies through the actual child-window text that:
   supported window size;
 - selecting text in the top original control updates the word tab, including a
   clear unmatched-word notice and then a matched word entry;
+- selecting the Japanese verb stem `渡さ` keeps a two-character range and matches
+  the dictionary entry supplied in the structured lookup data;
 - switching tabs keeps the pinned original and does not open additional windows;
 - the unified window fits inside the virtual screen on wide and narrow inputs;
 - the layout function always returns one `single` rectangle;

@@ -109,6 +109,8 @@ function japaneseDictionaryArchive() {
       ],
       ["大丈夫", "だいじょうふ", "", "", 100, ["男子汉"], 3, ""],
       ["大丈夫", "だいじょうぶ", "", "", 80, ["不要紧；没问题"], 4, ""],
+      ["使う", "つかう", "v5u", "v5u", 100, ["使用；用"], 5, ""],
+      ["渡す", "わたす", "v5s", "v5s", 100, ["递交；交给"], 6, ""],
     ]),
   });
 }
@@ -125,7 +127,7 @@ test("Yomitan lookup prefers imported Japanese definitions and keeps model meani
   const item = await store.importArchive(japaneseDictionaryArchive(), "shogakukan.zip");
   assert.equal(item.title, "小学館 日中・日中辞典");
   assert.equal(item.language, "ja");
-  assert.equal(item.termCount, 4);
+  assert.equal(item.termCount, 6);
   assert.equal(item.enabled, true);
   assert.equal((await fs.stat(path.join(root, item.archiveFile))).isFile(), true);
 
@@ -186,6 +188,87 @@ test("Yomitan lookup prefers imported Japanese definitions and keeps model meani
   await assert.rejects(
     fs.stat(path.join(root, item.archiveFile)),
     (error) => error.code === "ENOENT",
+  );
+});
+
+test("Japanese lookup preserves single-character and complete inflected spans", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-japanese-span-test-"));
+  const store = createYomitanDictionaryStore({ dataDir: root });
+  await store.initialize();
+  t.after(async () => {
+    store.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await store.importArchive(japaneseDictionaryArchive(), "shogakukan.zip");
+
+  const lookup = translatorInternals.buildJapaneseLookupData(
+    "彼は使っている",
+    "ja",
+    store,
+  );
+  assert.deepEqual(
+    lookup.segments
+      .filter((segment) => segment.kind === "fallback")
+      .map((segment) => segment.text),
+    ["彼", "は", "使", "って", "いる"],
+  );
+  const stem = lookup.words.find((word) => word.word === "使");
+  assert.ok(stem, "the single-character source span should remain lookupable");
+  assert.equal(stem.dictionaryForm, "使う");
+  assert.match(stem.meaningsZh[0], /使用/);
+
+  const phraseLookup = translatorInternals.buildJapaneseLookupData(
+    "人使いが荒い",
+    "ja",
+    store,
+  );
+  assert.deepEqual(
+    phraseLookup.segments
+      .filter((segment) => segment.kind === "fallback")
+      .map((segment) => segment.text),
+    ["人", "使い", "が", "荒い"],
+  );
+  assert.ok(
+    !phraseLookup.segments.some(
+      (segment) => segment.kind === "fallback" && segment.text === "人使いが荒い",
+    ),
+  );
+
+  const negativeLookup = translatorInternals.buildJapaneseLookupData(
+    "これで気を使わずに済む",
+    "ja",
+    store,
+  );
+  const negativeWord = negativeLookup.words.find((word) => word.word === "使わず");
+  assert.ok(negativeWord, "the complete negative verb form should remain lookupable");
+  assert.equal(negativeWord.dictionaryForm, "使う");
+  assert.match(negativeWord.meaningsZh[0], /使用/);
+  assert.ok(
+    negativeLookup.segments.some(
+      (segment) =>
+        segment.kind === "dictionary"
+        && segment.text === "使わず"
+        && segment.start === 5,
+    ),
+    "the matched dictionary span should preserve the complete inflected form",
+  );
+
+  const stemLookup = translatorInternals.buildJapaneseLookupData(
+    "人知れず渡さねばならない",
+    "ja",
+    store,
+  );
+  const verbStem = stemLookup.words.find((word) => word.word === "渡さ");
+  assert.ok(verbStem, "the dictionary-backed verb stem should remain lookupable");
+  assert.equal(verbStem.dictionaryForm, "渡す");
+  assert.ok(
+    stemLookup.segments.some(
+      (segment) =>
+        segment.kind === "dictionary"
+        && segment.text === "渡さ"
+        && segment.start === 4,
+    ),
+    "the verb stem span should include the content word before its kana suffix",
   );
 });
 

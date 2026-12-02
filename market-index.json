@@ -39,12 +39,12 @@
       },
       "versions": [
         {
-          "version": "1.0.0",
-          "publishTimestamp": 1796205081,
+          "version": "1.0.1",
+          "publishTimestamp": 1796205496,
           "source": {
             "type": "git",
             "url": "https://github.com/Rem114/dsh-screenshot-translator.git",
-            "commit": "10d5bd51ef288f40e2431a413d1c76b9713aca6a"
+            "commit": "cf116f14139f72a1114a630d843d3a3100ee8e23"
           },
           "engines": {}
         }

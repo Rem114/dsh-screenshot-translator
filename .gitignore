@@ -8,6 +8,7 @@ credentials*
 secrets*
 data/dictionaries/*.sqlite3
 data/dictionaries/*.sqlite3-*
+data/dictionaries/bundled-dictionaries.imported.json
 data/dictionaries/*.zip
 data/dictionaries/*.db
 data/dictionaries/*.csv

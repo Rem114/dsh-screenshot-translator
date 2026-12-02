@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-02 — v1.0.1
+
+- Include the complete ECDICT MIT license text in the packed plugin.
+- Persist deletion of a bundled dictionary so a later plugin version cannot silently restore it.
+- Re-import a bundled dictionary when its recorded index no longer exists.
+- Ignore runtime bundled-dictionary import markers in Git.
+
 ## 2026-12-02 — v1.0.0
 
 Initial standalone release.

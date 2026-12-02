@@ -322,6 +322,9 @@ test("bundled dictionary import is idempotent and does not resurrect a user-dele
   assert.equal(store.list().length, 1);
   assert.equal(store.list()[0].termCount, 1);
 
+  const marker = JSON.parse(await fs.readFile(markerPath, "utf8"));
+  marker.dictionaries["ecdict.csv"].deletedByUser = true;
+  await fs.writeFile(markerPath, JSON.stringify(marker), "utf8");
   await store.remove(store.list()[0].id);
   assert.deepEqual(store.list(), []);
   const second = await translatorInternals.importBundledDictionaries(options);

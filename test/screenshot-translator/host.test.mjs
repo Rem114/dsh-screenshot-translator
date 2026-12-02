@@ -485,6 +485,25 @@ test("bundled dictionaries auto-import into the user dictionary index on first i
     harness.warnings.some((warning) => warning.startsWith("dsh-screenshot-translator:")),
     JSON.stringify(harness.warnings),
   );
+
+  const removed = await harness.call("/dsh-screenshot-translator/dictionaries", {
+    method: "DELETE",
+    body: JSON.stringify({ id: dictionaries.body.items[0].id }),
+    contentType: "application/json",
+  });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  await fs.writeFile(
+    path.join(harness.bundledDictionaryDir, "ecdict.csv"),
+    `${csv}\n2,bundled-update,bundled-update,,updated,,n:100,,,,,,,`,
+    "utf8",
+  );
+  const tombstone = JSON.parse(
+    await fs.readFile(
+      path.join(harness.dictionaryDataDir, "bundled-dictionaries.imported.json"),
+      "utf8",
+    ),
+  );
+  assert.equal(tombstone.dictionaries["ecdict.csv"].deletedByUser, true);
 });
 
 test("Yomitan dictionaries import, persist their ZIP in the plugin data directory, toggle, and delete", async (t) => {

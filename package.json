@@ -1,6 +1,6 @@
 {
   "name": "dsh-screenshot-translator",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A multilingual DSH screenshot translator with selectable text, local dictionaries, detailed meaning breakdowns, and a persistent Windows capture helper.",
   "type": "module",
   "main": "lib/index.js",
@@ -46,6 +46,7 @@
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
+    "LICENSES",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],

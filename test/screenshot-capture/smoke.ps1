@@ -161,6 +161,7 @@ public static class DshCaptureSmokeNative
     private const uint WM_LBUTTONUP = 0x0202;
     private const uint WM_MOUSEWHEEL = 0x020A;
     private const uint BM_CLICK = 0x00F5;
+    private const uint EM_GETSEL = 0x00B0;
     private const uint EM_SETSEL = 0x00B1;
     private const uint EM_GETFIRSTVISIBLELINE = 0x00CE;
     private const uint SMTO_ABORTIFHUNG = 0x0002;
@@ -294,6 +295,26 @@ public static class DshCaptureSmokeNative
         if (start < 0) return false;
         SendMessage(target, EM_SETSEL, new IntPtr(start), new IntPtr(start + selectionText.Length));
         return true;
+    }
+
+    public static int GetDescendantSelectionLength(IntPtr parent, string containingText)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (GetControlText(child).IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return -1;
+
+        long packed = SendMessage(target, EM_GETSEL, IntPtr.Zero, IntPtr.Zero).ToInt64();
+        int start = (int)(packed & 0xFFFF);
+        int end = (int)((packed >> 16) & 0xFFFF);
+        return Math.Max(0, end - start);
     }
 
     public static NativeRect GetWindowBounds(IntPtr window)
@@ -553,6 +574,7 @@ $summary = [ordered]@{
     controlHotkey = $false; controlExit = $false; restartAfterExit = $false
     sentinelsRemoved = $false; userStatePreserved = $false
     originalTextWheel = $false; originalTextResize = $false; interactionSettings = $false
+    japaneseVerbStemSelection = $false
 }
 
 try {
@@ -814,6 +836,8 @@ try {
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '⚙')) {
             throw 'Could not close the result interaction settings.'
         }
+        [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
+        Start-Sleep -Milliseconds 200
         $summary.interactionSettings = $true
 
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
@@ -1035,25 +1059,44 @@ try {
             throw 'Switching result tabs closed the unified result window.'
         }
 
-        $japaneseOriginalMarker = '目瞑んな。'
+        $japaneseOriginalMarker = '人知れず渡さねばならない。'
         $japaneseLongText = (@(1..40 | ForEach-Object { $japaneseOriginalMarker }) -join "`n")
         $japaneseLogBefore = (Read-LogSafe $logPath).Length
         Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
             ok = $true; model = 'dictionary-model'; markdown = ''
             structured = [ordered]@{
                 sourceLanguage = 'ja'; sourceType = 'paragraph'
-                recognizedText = $japaneseLongText; translationZh = '别闭上眼睛。'
-                translationEn = 'Do not close your eyes.'
-                explanation = '「目瞑んな」是口语里的否定命令，意思是让对方不要闭眼，语气直接而急促。'
+                recognizedText = $japaneseLongText; translationZh = '必须不为人知地交出去。'
+                translationEn = 'It must be handed over without anyone knowing.'
+                explanation = '「渡さ」是「渡す」的未然形，和后面的「ねばならない」构成必须做的表达。'
                 words = @(
                     [ordered]@{
-                        word='目'; dictionaryForm='目'; phonetic='め'; partOfSpeech='名词'
-                        meaningsZh=@('眼，眼睛'); modelMeaningsZh=@('眼睛')
-                        dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='目'
+                        word='人知れず'; dictionaryForm='人知れず'; phonetic='ひとしれず'; partOfSpeech='副词'
+                        meaningsZh=@('不为人知地'); modelMeaningsZh=@('悄悄地')
+                        dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='人知れず'
                     },
                     [ordered]@{
-                        word='瞑んな'; dictionaryForm='瞑る'; phonetic='つむんな'; partOfSpeech='五段动词'
-                        meaningsZh=@('闭眼'); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='瞑る'
+                        word='渡さ'; dictionaryForm='渡す'; phonetic='わたさ'; partOfSpeech='五段动词'
+                        meaningsZh=@('递交；交给'); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'
+                    }
+                )
+                lookupSegments = @(
+                    [ordered]@{ text='人知れず'; start=0; end=4; kind='fallback' },
+                    [ordered]@{ text='渡'; start=4; end=5; kind='fallback' },
+                    [ordered]@{ text='さ'; start=5; end=6; kind='fallback' },
+                    [ordered]@{ text='ね'; start=6; end=7; kind='fallback' },
+                    [ordered]@{ text='ば'; start=7; end=8; kind='fallback' },
+                    [ordered]@{ text='なら'; start=8; end=10; kind='fallback' },
+                    [ordered]@{ text='ない'; start=10; end=12; kind='fallback' },
+                    [ordered]@{ text='渡'; start=4; end=5; kind='dictionary' },
+                    [ordered]@{ text='渡さ'; start=4; end=6; kind='dictionary' },
+                    [ordered]@{ text='さ'; start=5; end=6; kind='dictionary' }
+                )
+                lookupWords = @(
+                    [ordered]@{
+                        word='渡さ'; dictionaryForm='渡す'; phonetic='わたさ'; partOfSpeech='五段动词'
+                        meaningsZh=@('递交；交给'); dictionarySource='小学館3日中'
+                        dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'
                     }
                 )
                 grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
@@ -1064,6 +1107,28 @@ try {
             return $currentLog.Substring([Math]::Min($japaneseLogBefore, $currentLog.Length)).Contains(
                 ('Result panes populated for {0}: mode=structured; layout=single; words=2; meanings=1; original=True;' -f $captureId))
         }
+        $japaneseSelectionLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText(
+            $resultWindow,
+            $japaneseOriginalMarker,
+            '渡さ'
+        )) {
+            throw 'Could not select the Japanese verb stem 渡さ.'
+        }
+        $selectedCharacterLength = [DshCaptureSmokeNative]::GetDescendantSelectionLength(
+            $resultWindow,
+            $japaneseOriginalMarker
+        )
+        if ($selectedCharacterLength -ne 2) {
+            throw "Japanese selection expanded unexpectedly: length=$selectedCharacterLength"
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'Japanese verb-stem selection lookup' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            $newLog = $currentLog.Substring([Math]::Min($japaneseSelectionLogBefore, $currentLog.Length))
+            return $newLog.Contains('mode=selection; matched=True')
+        }
+        $summary.japaneseVerbStemSelection = $true
+        [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
         $previewFirstVisibleLine = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
             $resultWindow,
             $japaneseOriginalMarker
@@ -1118,8 +1183,8 @@ try {
         }
         Start-Sleep -Milliseconds 100
         $japaneseMeaning = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
-        if (-not $japaneseMeaning.Contains('语气直接而急促') -or
-            $japaneseMeaning.Contains('Do not close your eyes.') -or
+        if (-not $japaneseMeaning.Contains('未然形') -or
+            $japaneseMeaning.Contains('It must be handed over without anyone knowing.') -or
             $japaneseMeaning.Contains('可理解英文')) {
             throw ('A Japanese meaning tab contained English simplification or lacked the Chinese explanation: ' +
                 $japaneseMeaning.Replace([Environment]::NewLine, ' | '))
@@ -1154,6 +1219,8 @@ try {
                 ('Result panes populated for {0}: mode=structured; layout=single; words=1; meanings=1; original=True; active=meaning.' -f $captureId)
             )
         }
+        [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
+        Start-Sleep -Milliseconds 200
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '译文')) {
             throw 'Could not switch to the long translation result.'
         }

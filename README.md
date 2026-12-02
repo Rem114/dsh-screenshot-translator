@@ -18,6 +18,7 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 - Language-aware local lookup for Yomitan and Yomitan-format dictionaries.
 - Built-in ECDICT English-to-Chinese dictionary, imported into SQLite on first use.
 - Japanese dictionary-form lookup and script-based language fallback.
+- Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.
 - Hover lookup and selection lookup controls that can work together.
 - Result font scaling from 80% to 160%, including 36×36 vector gear and close buttons.
 - Rounded iOS-style controls, resizable result window, hidden system scrollbars, and wheel or keyboard scrolling.
@@ -60,6 +61,8 @@ Selected screenshots are temporarily stored in that directory and removed after 
 ```powershell
 node --test test/screenshot-translator/host.test.mjs test/screenshot-translator/dictionary.test.mjs
 node test/client-verify.mjs
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\lookup.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi
 ```

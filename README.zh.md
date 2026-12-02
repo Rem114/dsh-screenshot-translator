@@ -18,6 +18,7 @@
 - 按语种查询 Yomitan 及 Yomitan 格式的本地词典。
 - 内置 ECDICT 英汉词典，首次使用时自动导入 SQLite。
 - 支持日语辞书形查询，并在缺少语言信息时根据文字特征自动判断。
+- 日文原文优先命中完整活用形，例如 `使わず → 使う`；悬停不会把整段连续文字当成一个词，双击会校正到词典词段。
 - 悬停查词与划词查词可独立开启，也可同时使用。
 - 结果字号支持 80%–160%，齿轮与关闭按钮使用 36×36 矢量图标。
 - 原文区、设置浮层、页签、来源标签和主要按钮采用圆角设计。
@@ -61,6 +62,8 @@
 ```powershell
 node --test test/screenshot-translator/host.test.mjs test/screenshot-translator/dictionary.test.mjs
 node test/client-verify.mjs
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\lookup.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi
 ```

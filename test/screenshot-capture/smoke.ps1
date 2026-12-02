@@ -1,0 +1,1380 @@
+﻿#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [switch]$ExerciseUi,
+    [int]$TimeoutSeconds = 15,
+    [ValidateRange(80, 160)]
+    [int]$ResultFontScale = 110,
+    [string]$PreviewPath = '',
+    [string]$WordPreviewPath = '',
+    [string]$InteractionPreviewPath = '',
+    [string]$SmallWindowPreviewPath = ''
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+function Write-Utf8JsonAtomic {
+    param([string]$Path, $Value)
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    $temporaryPath = '{0}.{1}.tmp' -f $Path, [Guid]::NewGuid().ToString('N')
+    $backupPath = '{0}.{1}.bak' -f $Path, [Guid]::NewGuid().ToString('N')
+    try {
+        [System.IO.File]::WriteAllText($temporaryPath, ($Value | ConvertTo-Json -Depth 10), $encoding)
+        if ([System.IO.File]::Exists($Path)) {
+            [System.IO.File]::Replace($temporaryPath, $Path, $backupPath, $true)
+        } else {
+            [System.IO.File]::Move($temporaryPath, $Path)
+        }
+    } finally {
+        if ([System.IO.File]::Exists($temporaryPath)) { [System.IO.File]::Delete($temporaryPath) }
+        if ([System.IO.File]::Exists($backupPath)) { [System.IO.File]::Delete($backupPath) }
+    }
+}
+
+function Write-Utf8TextAtomic {
+    param([string]$Path, [string]$Text)
+    $temporaryPath = '{0}.{1}.tmp' -f $Path, [Guid]::NewGuid().ToString('N')
+    $backupPath = '{0}.{1}.bak' -f $Path, [Guid]::NewGuid().ToString('N')
+    try {
+        [System.IO.File]::WriteAllText($temporaryPath, $Text, [System.Text.UTF8Encoding]::new($false))
+        if ([System.IO.File]::Exists($Path)) {
+            [System.IO.File]::Replace($temporaryPath, $Path, $backupPath, $true)
+        } else {
+            [System.IO.File]::Move($temporaryPath, $Path)
+        }
+    } finally {
+        if ([System.IO.File]::Exists($temporaryPath)) { [System.IO.File]::Delete($temporaryPath) }
+        if ([System.IO.File]::Exists($backupPath)) { [System.IO.File]::Delete($backupPath) }
+    }
+}
+
+function Read-NextProtocolLine {
+    param([System.Diagnostics.Process]$Process, [int]$Timeout)
+    $task = $Process.StandardOutput.ReadLineAsync()
+    if (-not $task.Wait($Timeout * 1000)) {
+        throw "Timed out waiting for helper stdout after $Timeout seconds."
+    }
+    return $task.Result
+}
+
+function Wait-Until {
+    param([scriptblock]$Condition, [int]$Timeout, [string]$Description)
+    $deadline = [DateTime]::UtcNow.AddSeconds($Timeout)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (& $Condition) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Timed out waiting for $Description."
+}
+
+function Read-LogSafe {
+    param([string]$Path)
+    try {
+        if ([System.IO.File]::Exists($Path)) {
+            return [System.IO.File]::ReadAllText($Path)
+        }
+    } catch {}
+    return ''
+}
+
+function Get-WindowHandleFromLog {
+    param([string]$Log, [string]$Pattern)
+    $match = [System.Text.RegularExpressions.Regex]::Match($Log, $Pattern)
+    if (-not $match.Success) { return [IntPtr]::Zero }
+    return [IntPtr]::new([Convert]::ToInt64($match.Groups[1].Value, 16))
+}
+
+function ConvertTo-MouseLParam {
+    param([int]$X, [int]$Y)
+    return [IntPtr](($Y -shl 16) -bor ($X -band 0xFFFF))
+}
+
+function Test-JsonEvent {
+    param([string]$Line, [string]$ExpectedType)
+    if ([string]::IsNullOrWhiteSpace($Line)) {
+        throw "Expected a $ExpectedType protocol line, but stdout ended."
+    }
+    $event = ConvertFrom-Json -InputObject $Line
+    if ([string]$event.type -ne $ExpectedType) {
+        throw "Expected protocol event $ExpectedType, got: $Line"
+    }
+    return $event
+}
+
+function Start-HelperProcess {
+    param(
+        [System.Diagnostics.ProcessStartInfo]$StartInfo,
+        [System.Collections.Generic.List[object]]$HelperRuns
+    )
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $StartInfo
+    if (-not $process.Start()) { throw 'The helper process did not start.' }
+    $record = [pscustomobject]@{
+        Process = $process
+        StderrTask = $process.StandardError.ReadToEndAsync()
+    }
+    [void]$HelperRuns.Add($record)
+    return $record
+}
+
+function Complete-HelperRun {
+    param($Record, [int]$Timeout)
+    $process = $Record.Process
+    if (-not $process.WaitForExit($Timeout * 1000)) {
+        throw 'The helper did not exit.'
+    }
+    $remaining = $process.StandardOutput.ReadToEnd()
+    if (-not [string]::IsNullOrWhiteSpace($remaining)) {
+        throw "Unexpected extra stdout: $remaining"
+    }
+    if ($Record.StderrTask.Wait($Timeout * 1000)) {
+        $stderr = $Record.StderrTask.Result
+        if (-not [string]::IsNullOrWhiteSpace($stderr)) {
+            throw "Helper wrote to stderr: $stderr"
+        }
+    }
+    if ($process.ExitCode -ne 0) {
+        throw "Helper exited with code $($process.ExitCode)."
+    }
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class DshCaptureSmokeNative
+{
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    private const uint WM_GETTEXT = 0x000D;
+    private const uint WM_GETTEXTLENGTH = 0x000E;
+    private const uint WM_NCHITTEST = 0x0084;
+    private const uint WM_LBUTTONDOWN = 0x0201;
+    private const uint WM_MOUSEMOVE = 0x0200;
+    private const uint WM_LBUTTONUP = 0x0202;
+    private const uint WM_MOUSEWHEEL = 0x020A;
+    private const uint BM_CLICK = 0x00F5;
+    private const uint EM_SETSEL = 0x00B1;
+    private const uint EM_GETFIRSTVISIBLELINE = 0x00CE;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    public delegate bool EnumChildProc(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr window);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetWindowRect(IntPtr window, out NativeRect rectangle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(
+        IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumChildWindows(IntPtr parent, EnumChildProc callback, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(
+        IntPtr window, uint message, IntPtr wParam, StringBuilder lParam,
+        uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(
+        IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out IntPtr result);
+
+    private static string GetControlText(IntPtr window)
+    {
+        IntPtr lengthResult;
+        IntPtr lengthValue = SendMessageTimeout(
+            window, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero,
+            SMTO_ABORTIFHUNG, 1000, out lengthResult);
+        if (lengthValue == IntPtr.Zero) return string.Empty;
+
+        int reportedLength = unchecked((int)lengthValue.ToInt64());
+        int capacity = Math.Min(Math.Max(reportedLength + 2, 65536), 1024 * 1024);
+        StringBuilder buffer = new StringBuilder(capacity);
+        IntPtr textResult;
+        SendMessageTimeout(
+            window, WM_GETTEXT, new IntPtr(buffer.Capacity), buffer,
+            SMTO_ABORTIFHUNG, 1000, out textResult);
+        return buffer.ToString();
+    }
+
+    public static string GetDescendantText(IntPtr parent)
+    {
+        StringBuilder combined = new StringBuilder();
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            string text = GetControlText(child);
+            if (!string.IsNullOrWhiteSpace(text)) combined.AppendLine(text);
+            return true;
+        }, IntPtr.Zero);
+        return combined.ToString();
+    }
+
+    public static bool ClickDescendantByText(IntPtr parent, string text)
+    {
+        bool clicked = false;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            {
+                SendMessage(child, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+                clicked = true;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return clicked;
+    }
+
+    public static int CountDescendantByText(IntPtr parent, string text)
+    {
+        int count = 0;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal)) count++;
+            return true;
+        }, IntPtr.Zero);
+        return count;
+    }
+
+    public static bool SelectDescendantText(IntPtr parent, string containingText, string selectionText)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            string text = GetControlText(child);
+            if (text.IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return false;
+
+        string content = GetControlText(target);
+        int start = content.IndexOf(selectionText, StringComparison.OrdinalIgnoreCase);
+        if (start < 0) return false;
+        SendMessage(target, EM_SETSEL, new IntPtr(start), new IntPtr(start + selectionText.Length));
+        return true;
+    }
+
+    public static NativeRect GetWindowBounds(IntPtr window)
+    {
+        NativeRect rectangle;
+        GetWindowRect(window, out rectangle);
+        return rectangle;
+    }
+
+    public static IntPtr MakeLParam(int x, int y)
+    {
+        return new IntPtr((y << 16) | (x & 0xFFFF));
+    }
+
+    public static int SendMessageValue(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
+    {
+        return unchecked((int)SendMessage(window, message, wParam, lParam).ToInt64());
+    }
+
+    public static bool DragDescendantByText(IntPtr parent, string text, int deltaY, int occurrence = 0)
+    {
+        IntPtr target = IntPtr.Zero;
+        int seen = 0;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            {
+                if (seen == occurrence)
+                {
+                    target = child;
+                    return false;
+                }
+                seen++;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return false;
+
+        NativeRect rectangle;
+        if (!GetWindowRect(target, out rectangle)) return false;
+        int x = (rectangle.Left + rectangle.Right) / 2;
+        int y = (rectangle.Top + rectangle.Bottom) / 2;
+        SetCursorPos(x, y);
+        PostMessage(target, WM_LBUTTONDOWN, new IntPtr(1), MakeLParam(15, 5));
+        SetCursorPos(x, y + deltaY);
+        PostMessage(target, WM_MOUSEMOVE, new IntPtr(1), MakeLParam(15, 5 + deltaY));
+        PostMessage(target, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(15, 5 + deltaY));
+        return true;
+    }
+
+    public static bool ClickDescendantPhysicalByText(IntPtr parent, string text)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return false;
+
+        NativeRect rectangle;
+        if (!GetWindowRect(target, out rectangle)) return false;
+        int x = (rectangle.Left + rectangle.Right) / 2;
+        int y = (rectangle.Top + rectangle.Bottom) / 2;
+        if (!SetCursorPos(x, y)) return false;
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(60);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+        return true;
+    }
+
+    public static bool DragDescendantPhysicalByText(IntPtr parent, string text, int deltaY)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return false;
+
+        NativeRect rectangle;
+        if (!GetWindowRect(target, out rectangle)) return false;
+        int x = (rectangle.Left + rectangle.Right) / 2;
+        int y = (rectangle.Top + rectangle.Bottom) / 2;
+        if (!SetCursorPos(x, y)) return false;
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(60);
+        SetCursorPos(x, y + deltaY);
+        Thread.Sleep(60);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+        return true;
+    }
+
+    public static NativeRect GetDescendantBoundsForText(IntPtr parent, string containingText)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            string text = GetControlText(child);
+            if (text.IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        NativeRect rectangle;
+        if (target == IntPtr.Zero || !GetWindowRect(target, out rectangle))
+        {
+            return new NativeRect();
+        }
+        return rectangle;
+    }
+
+    public static int GetDescendantHeightForText(IntPtr parent, string containingText)
+    {
+        NativeRect rectangle = GetDescendantBoundsForText(parent, containingText);
+        if (rectangle.Right <= rectangle.Left || rectangle.Bottom <= rectangle.Top) return -1;
+        return rectangle.Bottom - rectangle.Top;
+    }
+
+    public static int GetFirstVisibleLineForText(IntPtr parent, string containingText)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            string text = GetControlText(child);
+            if (text.IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return -1;
+        return SendMessageValue(target, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static bool WheelDescendantByText(IntPtr parent, string containingText, int delta)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            string text = GetControlText(child);
+            if (text.IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return false;
+        return PostMessage(target, WM_MOUSEWHEEL, new IntPtr(delta << 16), IntPtr.Zero);
+    }
+
+    public static bool ResizeWindow(IntPtr window, int width, int height)
+    {
+        const uint SWP_NOMOVE = 0x0002;
+        const uint SWP_NOZORDER = 0x0004;
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+    }
+
+    public static int GetWindowHeight(IntPtr window)
+    {
+        NativeRect rectangle;
+        if (!GetWindowRect(window, out rectangle)) return 0;
+        return Math.Max(0, rectangle.Bottom - rectangle.Top);
+    }
+
+    public static bool IsWindowInsideVirtualScreen(IntPtr window)
+    {
+        NativeRect rectangle;
+        if (!GetWindowRect(window, out rectangle)) return false;
+        int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        return rectangle.Left >= left && rectangle.Top >= top
+            && rectangle.Right <= right && rectangle.Bottom <= bottom
+            && rectangle.Right > rectangle.Left && rectangle.Bottom > rectangle.Top;
+    }
+}
+'@
+
+$helperPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\lib\screenshot-capture.ps1'))
+if (-not [System.IO.File]::Exists($helperPath)) { throw "Helper not found: $helperPath" }
+
+$tokens = $null
+$parseErrors = $null
+$helperAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    $helperPath, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) {
+    $formatted = $parseErrors | ForEach-Object {
+        '{0}:{1} {2}' -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message
+    }
+    throw ('PowerShell 5.1 parse failed:' + [Environment]::NewLine + ($formatted -join [Environment]::NewLine))
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+$layoutNames = @('Get-RectangleIntersectionArea', 'Get-ResultCardLayout')
+$layoutFunctions = @($helperAst.FindAll({
+    param($node)
+    return ($node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $layoutNames -contains $node.Name)
+}, $true))
+if ($layoutFunctions.Count -ne $layoutNames.Count) { throw 'Could not load layout functions.' }
+foreach ($layoutFunction in $layoutFunctions) { Invoke-Expression $layoutFunction.Extent.Text }
+$wideLayout = Get-ResultCardLayout `
+    -VirtualBounds ([System.Drawing.Rectangle]::new(0, 0, 1100, 900)) `
+    -SelectionBounds ([System.Drawing.Rectangle]::new(40, 80, 240, 120))
+$narrowLayout = Get-ResultCardLayout `
+    -VirtualBounds ([System.Drawing.Rectangle]::new(0, 0, 680, 900)) `
+    -SelectionBounds ([System.Drawing.Rectangle]::new(40, 80, 240, 120))
+if ($wideLayout.Mode -ne 'single' -or
+    $wideLayout.Main.Width -lt 760 -or
+    $wideLayout.Main.Height -lt 560 -or
+    -not $wideLayout.Words.IsEmpty -or
+    -not $wideLayout.Grammar.IsEmpty) {
+    throw 'Wide layout did not use one large unified result window.'
+}
+if ($narrowLayout.Mode -ne 'single' -or
+    $narrowLayout.Main.Width -ne 656 -or
+    $narrowLayout.Main.Height -lt 560) {
+    throw 'Narrow layout did not shrink the unified result window safely.'
+}
+
+$stateDir = Join-Path ([System.IO.Path]::GetTempPath()) ('dsh-capture-smoke-' + [Guid]::NewGuid().ToString('N'))
+[System.IO.Directory]::CreateDirectory($stateDir) | Out-Null
+$logPath = Join-Path $stateDir 'helper.log'
+$controlPath = Join-Path $stateDir 'helper-control.json'
+$windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$initialHotkey = 'Ctrl+Alt+Shift+F20'
+$updatedHotkey = 'Ctrl+Alt+Shift+F21'
+$controlHotkey = 'Ctrl+Alt+Shift+Semicolon'
+$restartHotkey = 'Ctrl+Alt+Shift+F19'
+Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'helper-config.json') -Value ([ordered]@{
+    hotkey = $initialHotkey; showBubble = [bool]$ExerciseUi
+})
+Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'settings.json') -Value ([ordered]@{ smokeMarker = 'preserve-me' })
+Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'user-state.json') -Value ([ordered]@{ smokeMarker = 'preserve-me-too' })
+
+$helperRuns = New-Object System.Collections.Generic.List[object]
+$currentRecord = $null
+$succeeded = $false
+$summary = [ordered]@{
+    helperPath = $helperPath; stateDir = $stateDir; exerciseUi = [bool]$ExerciseUi
+    wideLayoutMode = $wideLayout.Mode; narrowLayoutMode = $narrowLayout.Mode
+    controlHotkey = $false; controlExit = $false; restartAfterExit = $false
+    sentinelsRemoved = $false; userStatePreserved = $false
+    originalTextWheel = $false; originalTextResize = $false; interactionSettings = $false
+}
+
+try {
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $windowsPowerShell
+    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -StateDir "{1}"' -f $helperPath, $stateDir
+    $startInfo.WorkingDirectory = $stateDir
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+    $currentRecord = Start-HelperProcess -StartInfo $startInfo -HelperRuns $helperRuns
+    $process = $currentRecord.Process
+    $summary.ready = Read-NextProtocolLine -Process $process -Timeout $TimeoutSeconds
+    [void](Test-JsonEvent -Line $summary.ready -ExpectedType 'ready')
+
+    Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'helper-config.json') -Value ([ordered]@{
+        hotkey = $updatedHotkey
+        showBubble = [bool]$ExerciseUi
+        fontScale = [int]$ResultFontScale
+    })
+    $configHotkey = Test-JsonEvent -Line (Read-NextProtocolLine $process $TimeoutSeconds) -ExpectedType 'hotkey'
+    if ([string]$configHotkey.hotkey -ne $updatedHotkey) { throw 'Config hotkey event mismatch.' }
+
+    Write-Utf8JsonAtomic -Path $controlPath -Value ([ordered]@{ action = 'hotkey'; hotkey = $controlHotkey })
+    $controlEvent = Test-JsonEvent -Line (Read-NextProtocolLine $process $TimeoutSeconds) -ExpectedType 'hotkey'
+    if ([string]$controlEvent.hotkey -ne $controlHotkey) { throw 'Control hotkey event mismatch.' }
+    Wait-Until -Timeout $TimeoutSeconds -Description 'control hotkey consumption' -Condition { -not [System.IO.File]::Exists($controlPath) }
+    $summary.controlHotkey = $true
+
+    if ($ExerciseUi) {
+        $captureId = 'smoke-' + [Guid]::NewGuid().ToString('N')
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'capture-request.json') -Value ([ordered]@{ id = $captureId })
+        $overlay = [IntPtr]::Zero
+        Wait-Until -Timeout $TimeoutSeconds -Description 'overlay window' -Condition {
+            $overlay = Get-WindowHandleFromLog (Read-LogSafe $logPath) 'Selection overlay opened .*; hwnd=0x([0-9A-Fa-f]+)'
+            return ($overlay -ne [IntPtr]::Zero -and [DshCaptureSmokeNative]::IsWindow($overlay))
+        }
+        $overlay = Get-WindowHandleFromLog (Read-LogSafe $logPath) 'Selection overlay opened .*; hwnd=0x([0-9A-Fa-f]+)'
+        $startPoint = ConvertTo-MouseLParam 48 48
+        $endPoint = ConvertTo-MouseLParam 320 240
+        $previousDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            [void][DshCaptureSmokeNative]::PostMessage($overlay, 0x0201, [IntPtr]1, $startPoint)
+            Start-Sleep -Milliseconds 120
+            [void][DshCaptureSmokeNative]::PostMessage($overlay, 0x0200, [IntPtr]1, $endPoint)
+            Start-Sleep -Milliseconds 120
+            [void][DshCaptureSmokeNative]::PostMessage($overlay, 0x0202, [IntPtr]0, $endPoint)
+        } finally {
+            if ($previousDpiContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($previousDpiContext)
+            }
+        }
+
+        $captureLine = Read-NextProtocolLine $process $TimeoutSeconds
+        $capture = Test-JsonEvent $captureLine 'capture'
+        if ([string]$capture.id -ne $captureId) { throw 'Capture id mismatch.' }
+
+        $originalMarker = 'The quick brown fox jumps over the lazy dog.'
+        $translationMarker = '敏捷的棕色狐狸跃过了那只懒狗。'
+        $resultPath = Join-Path $stateDir ('result-{0}.json' -f $captureId)
+        Write-Utf8JsonAtomic -Path $resultPath -Value ([ordered]@{
+            ok = $true; model = 'smoke-model'; partial = $true; markdown = ''
+            structured = [ordered]@{
+                sourceType = 'sentence'; recognizedText = $originalMarker; translationZh = $translationMarker
+                translationEn = ''; words = @(); grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'progressive translation preview' -Condition {
+            (Read-LogSafe $logPath).Contains(
+                ('Result panes populated for {0}: mode=structured; layout=single; words=0; meanings=0; original=True; active=translation.' -f $captureId))
+        }
+        $previewLog = Read-LogSafe $logPath
+        $previewWindow = Get-WindowHandleFromLog $previewLog ('Result bubble opened for ' + [Regex]::Escape($captureId) + '; hwnd=0x([0-9A-Fa-f]+)')
+        $previewText = [DshCaptureSmokeNative]::GetDescendantText($previewWindow)
+        if (-not $previewText.Contains($translationMarker) -or
+            -not $previewText.Contains('译文已生成 · 正在补充词义与意思拆解')) {
+            throw 'The progressive translation preview was not shown before the full result.'
+        }
+        $summary.partialResultShown = $true
+
+        Write-Utf8JsonAtomic -Path $resultPath -Value ([ordered]@{
+            ok = $true; model = 'smoke-model'; markdown = "# 完整报告`n$translationMarker"
+            structured = [ordered]@{
+                sourceLanguage = 'en'; sourceType = 'sentence'; recognizedText = $originalMarker; translationZh = $translationMarker
+                translationEn = 'The fast brown fox jumps over the lazy dog.'
+                explanation = '这句话用轻快的节奏描写一只敏捷的狐狸越过懒狗，画面感很强，并没有额外的命令或警告意味。'
+                words = @(
+                    [ordered]@{
+                        word='quick'; dictionaryForm='quick'; phonetic='kwɪk'; partOfSpeech='adj.'
+                        meaningsZh=@('敏捷的；快速的'); modelMeaningsZh=@('此处形容动作轻快')
+                        definitionEn='moving fast'; dictionarySource='ECDICT'; dictionaryAttribution='MIT License'; dictionaryHeadword='quick'
+                    },
+                    [ordered]@{ word='lazy'; dictionaryForm='lazy'; phonetic='ˈleɪzi'; partOfSpeech='adj.'; meaningsZh=@('懒惰的'); definitionEn='not willing to work' }
+                )
+                grammar = @(); collocations = @(); pitfalls = @()
+                markdown = "# 完整报告`n$translationMarker"
+            }
+        })
+
+        Wait-Until -Timeout $TimeoutSeconds -Description 'unified result panes' -Condition {
+            (Read-LogSafe $logPath).Contains(
+                ('Result panes populated for {0}: mode=structured; layout=single; words=2; meanings=1; original=True; active=translation.' -f $captureId))
+        }
+        $log = Read-LogSafe $logPath
+        $resultWindow = Get-WindowHandleFromLog $log ('Result bubble opened for ' + [Regex]::Escape($captureId) + '; hwnd=0x([0-9A-Fa-f]+)')
+        if (-not [DshCaptureSmokeNative]::IsWindow($resultWindow) -or
+            -not [DshCaptureSmokeNative]::IsWindowInsideVirtualScreen($resultWindow)) {
+            throw 'The unified result window is missing or outside the virtual screen.'
+        }
+        if ($log.Contains('Result words card opened') -or $log.Contains('Result grammar card opened')) {
+            throw 'The helper opened legacy side-card windows instead of the unified result window.'
+        }
+        $resultBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $rightHit = [DshCaptureSmokeNative]::SendMessageValue(
+            $resultWindow, 0x0084, [IntPtr]::Zero,
+            [DshCaptureSmokeNative]::MakeLParam($resultBounds.Right - 2, [int](($resultBounds.Top + $resultBounds.Bottom) / 2))
+        )
+        $cornerHit = [DshCaptureSmokeNative]::SendMessageValue(
+            $resultWindow, 0x0084, [IntPtr]::Zero,
+            [DshCaptureSmokeNative]::MakeLParam($resultBounds.Right - 2, $resultBounds.Bottom - 2)
+        )
+        $centerHit = [DshCaptureSmokeNative]::SendMessageValue(
+            $resultWindow, 0x0084, [IntPtr]::Zero,
+            [DshCaptureSmokeNative]::MakeLParam([int](($resultBounds.Left + $resultBounds.Right) / 2), [int](($resultBounds.Top + $resultBounds.Bottom) / 2))
+        )
+        if ($rightHit -ne 11 -or $cornerHit -ne 17 -or $centerHit -ne 1) {
+            throw "Frameless resize hit-test failed: right=$rightHit corner=$cornerHit center=$centerHit"
+        }
+
+        $allText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $allText.Contains($translationMarker) -or -not $allText.Contains($originalMarker)) {
+            throw 'Unified result window did not contain translation and source text.'
+        }
+        if ($allText.Contains('顶部固定显示') -or $allText.Contains('可悬停或划选单词')) {
+            throw 'The obsolete original-text instruction label is still visible.'
+        }
+        foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部')) {
+            if (-not $allText.Contains($label)) { throw "Unified result window is missing $label." }
+        }
+        $gearBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '⚙')
+        $closeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '×')
+        $gearWidth = $gearBounds.Right - $gearBounds.Left
+        $gearHeight = $gearBounds.Bottom - $gearBounds.Top
+        $closeWidth = $closeBounds.Right - $closeBounds.Left
+        $closeHeight = $closeBounds.Bottom - $closeBounds.Top
+        $buttonGap = $closeBounds.Left - $gearBounds.Right
+        $closeRightMargin = $resultBounds.Right - $closeBounds.Right
+        if ($gearWidth -lt 24 -or $gearHeight -lt 24 -or
+            $closeWidth -lt 24 -or $closeHeight -lt 24 -or
+            [Math]::Abs($gearWidth - $closeWidth) -gt 1 -or
+            [Math]::Abs($gearHeight - $closeHeight) -gt 1 -or
+            [Math]::Abs($gearBounds.Top - $closeBounds.Top) -gt 1 -or
+            $buttonGap -lt 4 -or $buttonGap -gt 12 -or
+            $closeRightMargin -lt 6 -or $closeRightMargin -gt 12) {
+            throw (
+                'Header icon alignment failed: gear={0}x{1}@{2},{3}; close={4}x{5}@{6},{7}; gap={8}; right={9}' -f
+                $gearWidth, $gearHeight, $gearBounds.Left, $gearBounds.Top,
+                $closeWidth, $closeHeight, $closeBounds.Left, $closeBounds.Top,
+                $buttonGap, $closeRightMargin
+            )
+        }
+        $summary.headerIcons = $true
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '⚙')) {
+            throw 'Could not open the result interaction settings.'
+        }
+        Start-Sleep -Milliseconds 100
+        $interactionText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        foreach ($label in @('阅读交互', '悬停查词', '划词查词', '字号', "$ResultFontScale%")) {
+            if (-not $interactionText.Contains($label)) {
+                throw "Result interaction settings are missing $label."
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($InteractionPreviewPath)) {
+            Start-Sleep -Milliseconds 300
+            $interactionDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+            try {
+                $interactionBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $interactionWidth = $interactionBounds.Right - $interactionBounds.Left
+                $interactionHeight = $interactionBounds.Bottom - $interactionBounds.Top
+                $interactionFullPath = [System.IO.Path]::GetFullPath($InteractionPreviewPath)
+                [System.IO.Directory]::CreateDirectory(
+                    [System.IO.Path]::GetDirectoryName($interactionFullPath)
+                ) | Out-Null
+                $interactionBitmap = New-Object System.Drawing.Bitmap($interactionWidth, $interactionHeight)
+                $interactionGraphics = [System.Drawing.Graphics]::FromImage($interactionBitmap)
+                try {
+                    $interactionGraphics.CopyFromScreen(
+                        $interactionBounds.Left,
+                        $interactionBounds.Top,
+                        0,
+                        0,
+                        [System.Drawing.Size]::new($interactionWidth, $interactionHeight)
+                    )
+                    $interactionBitmap.Save($interactionFullPath, [System.Drawing.Imaging.ImageFormat]::Png)
+                } finally {
+                    $interactionGraphics.Dispose()
+                    $interactionBitmap.Dispose()
+                }
+            } finally {
+                if ($interactionDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($interactionDpiContext)
+                }
+            }
+            $summary.interactionPreview = $interactionFullPath
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+            $resultWindow,
+            '悬停查词开关'
+        )) {
+            throw 'Could not disable hover lookup.'
+        }
+        $hoverOff = Test-JsonEvent -Line (Read-NextProtocolLine $process $TimeoutSeconds) `
+            -ExpectedType 'lookup-settings'
+        if ($hoverOff.hoverLookup -ne $false -or $hoverOff.selectionLookup -ne $true) {
+            throw "Unexpected hover preference event: $($hoverOff | ConvertTo-Json -Compress)"
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+            $resultWindow,
+            '划词查词开关'
+        )) {
+            throw 'Could not disable selection lookup.'
+        }
+        $selectionOff = Test-JsonEvent -Line (Read-NextProtocolLine $process $TimeoutSeconds) `
+            -ExpectedType 'lookup-settings'
+        if ($selectionOff.hoverLookup -ne $false -or $selectionOff.selectionLookup -ne $false) {
+            throw "Unexpected selection preference event: $($selectionOff | ConvertTo-Json -Compress)"
+        }
+        if ($ResultFontScale -lt 160) {
+            if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '+')) {
+                throw 'Could not increase the result font size.'
+            }
+            $fontChanged = Test-JsonEvent -Line (Read-NextProtocolLine $process $TimeoutSeconds) `
+                -ExpectedType 'lookup-settings'
+            $expectedFontScale = $ResultFontScale + 5
+            if ([int]$fontChanged.fontScale -ne $expectedFontScale) {
+                throw "Unexpected font preference event: $($fontChanged | ConvertTo-Json -Compress)"
+            }
+            $summary.fontScale = [int]$fontChanged.fontScale
+        } else {
+            $summary.fontScale = 160
+        }
+        foreach ($toggleText in @('悬停查词开关', '划词查词开关')) {
+            if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+                $resultWindow,
+                $toggleText
+            )) {
+                throw "Could not restore $toggleText."
+            }
+            $restoredEvent = Test-JsonEvent -Line (Read-NextProtocolLine $process $TimeoutSeconds) `
+                -ExpectedType 'lookup-settings'
+        }
+        if ($restoredEvent.hoverLookup -ne $true -or $restoredEvent.selectionLookup -ne $true) {
+            throw "Lookup modes did not coexist after restore: $($restoredEvent | ConvertTo-Json -Compress)"
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '⚙')) {
+            throw 'Could not close the result interaction settings.'
+        }
+        $summary.interactionSettings = $true
+
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
+            throw 'Could not switch the unified result window to the word tab.'
+        }
+        Start-Sleep -Milliseconds 100
+        $wordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $wordText.Contains('quick') -or -not $wordText.Contains('kwɪk') -or
+            -not $wordText.Contains('敏捷的') -or -not $wordText.Contains('[adj.]') -or
+            -not $wordText.Contains('来源') -or
+            -not $wordText.Contains('ECDICT') -or
+            -not $wordText.Contains('模型语境补充') -or
+            $wordText.Contains('MIT License') -or
+            $wordText.Contains('%s')) {
+            throw ('Word tab did not contain correctly formatted dictionary content: ' +
+                $wordText.Replace([Environment]::NewLine, ' | '))
+        }
+        if (-not [string]::IsNullOrWhiteSpace($WordPreviewPath)) {
+            Start-Sleep -Milliseconds 400
+            $wordPreviewDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+            try {
+                $wordPreviewBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $wordPreviewWidth = $wordPreviewBounds.Right - $wordPreviewBounds.Left
+                $wordPreviewHeight = $wordPreviewBounds.Bottom - $wordPreviewBounds.Top
+                $wordPreviewFullPath = [System.IO.Path]::GetFullPath($WordPreviewPath)
+                [System.IO.Directory]::CreateDirectory(
+                    [System.IO.Path]::GetDirectoryName($wordPreviewFullPath)
+                ) | Out-Null
+                $wordPreviewBitmap = New-Object System.Drawing.Bitmap($wordPreviewWidth, $wordPreviewHeight)
+                $wordPreviewGraphics = [System.Drawing.Graphics]::FromImage($wordPreviewBitmap)
+                try {
+                    $wordPreviewGraphics.CopyFromScreen(
+                        $wordPreviewBounds.Left,
+                        $wordPreviewBounds.Top,
+                        0,
+                        0,
+                        [System.Drawing.Size]::new($wordPreviewWidth, $wordPreviewHeight)
+                    )
+                    $wordPreviewBitmap.Save($wordPreviewFullPath, [System.Drawing.Imaging.ImageFormat]::Png)
+                } finally {
+                    $wordPreviewGraphics.Dispose()
+                    $wordPreviewBitmap.Dispose()
+                }
+            } finally {
+                if ($wordPreviewDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($wordPreviewDpiContext)
+                }
+            }
+            $summary.wordPreview = $wordPreviewFullPath
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '意思拆解')) {
+            throw 'Could not switch the unified result window to the meaning tab.'
+        }
+        Start-Sleep -Milliseconds 100
+        $grammarText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $grammarText.Contains('这句话用轻快的节奏描写') -or
+            $grammarText.Contains('语义块与用法') -or
+            $grammarText.Contains('理解提醒') -or
+            $grammarText.Contains('1. 整体意思')) {
+            throw 'Meaning tab did not contain one coherent explanation paragraph.'
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '译文')) {
+            throw 'Could not switch the unified result window back to the translation tab.'
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($PreviewPath)) {
+            # Let all three top-level WinForms finish their first paint before
+            # taking the optional visual-regression capture.
+            Start-Sleep -Milliseconds 600
+            $layoutLine = ($log -split '\r?\n' | Where-Object {
+                $_ -match ('Result layout prepared for ' + [Regex]::Escape($captureId) + ':')
+            } | Select-Object -Last 1)
+            $layoutPattern = 'mode=single; main=\{X=(-?\d+),Y=(-?\d+),Width=(\d+),Height=(\d+)\}'
+            if ($layoutLine -notmatch $layoutPattern) {
+                throw 'Could not parse the unified result rectangle for the preview.'
+            }
+            $left = [int]$Matches[1]
+            $top = [int]$Matches[2]
+            $width = [Math]::Max(1, [int]$Matches[3])
+            $height = [Math]::Max(1, [int]$Matches[4])
+            $fullPreviewPath = [System.IO.Path]::GetFullPath($PreviewPath)
+            $previewDirectory = [System.IO.Path]::GetDirectoryName($fullPreviewPath)
+            [System.IO.Directory]::CreateDirectory($previewDirectory) | Out-Null
+            $previewBitmap = New-Object System.Drawing.Bitmap($width, $height)
+            $previewGraphics = [System.Drawing.Graphics]::FromImage($previewBitmap)
+            $previewDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+            try {
+                $previewGraphics.CopyFromScreen($left, $top, 0, 0, [System.Drawing.Size]::new($width, $height))
+                $previewBitmap.Save($fullPreviewPath, [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+                if ($previewDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($previewDpiContext)
+                }
+                $previewGraphics.Dispose()
+                $previewBitmap.Dispose()
+            }
+            $summary.resultPreview = $fullPreviewPath
+        }
+
+        $resizeLogBefore = (Read-LogSafe $logPath).Length
+        $beforeWindowResize = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $targetWidth = [Math]::Max(600, ($beforeWindowResize.Right - $beforeWindowResize.Left) - 40)
+        $targetHeight = [Math]::Max(520, ($beforeWindowResize.Bottom - $beforeWindowResize.Top) + 30)
+        if (-not [DshCaptureSmokeNative]::ResizeWindow($resultWindow, $targetWidth, $targetHeight)) {
+            throw 'Could not resize the unified result window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'window resize log' -Condition {
+            (Read-LogSafe $logPath).Substring([Math]::Min($resizeLogBefore, (Read-LogSafe $logPath).Length)).Contains(
+                'Result window resized:'
+            )
+        }
+        $afterWindowResize = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if (($afterWindowResize.Right - $afterWindowResize.Left) -ne $targetWidth -or
+            ($afterWindowResize.Bottom - $afterWindowResize.Top) -ne $targetHeight) {
+            throw 'The unified result window did not apply the requested size.'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($SmallWindowPreviewPath)) {
+            if (-not [DshCaptureSmokeNative]::ResizeWindow($resultWindow, 560, 420)) {
+                throw 'Could not resize the unified result window to its compact size.'
+            }
+            Start-Sleep -Milliseconds 250
+            $smallWindowDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+            try {
+                $smallWindowBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $smallWindowWidth = $smallWindowBounds.Right - $smallWindowBounds.Left
+                $smallWindowHeight = $smallWindowBounds.Bottom - $smallWindowBounds.Top
+                if ($smallWindowWidth -lt 560 -or $smallWindowHeight -lt 420) {
+                    throw "Compact result window is smaller than its supported minimum: ${smallWindowWidth}x${smallWindowHeight}"
+                }
+                $smallWindowText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+                foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部', '翻译完成')) {
+                    if (-not $smallWindowText.Contains($label)) {
+                        throw "Compact result window is missing $label."
+                    }
+                }
+                $smallWindowFullPath = [System.IO.Path]::GetFullPath($SmallWindowPreviewPath)
+                [System.IO.Directory]::CreateDirectory(
+                    [System.IO.Path]::GetDirectoryName($smallWindowFullPath)
+                ) | Out-Null
+                $smallWindowBitmap = New-Object System.Drawing.Bitmap($smallWindowWidth, $smallWindowHeight)
+                $smallWindowGraphics = [System.Drawing.Graphics]::FromImage($smallWindowBitmap)
+                try {
+                    $smallWindowGraphics.CopyFromScreen(
+                        $smallWindowBounds.Left,
+                        $smallWindowBounds.Top,
+                        0,
+                        0,
+                        [System.Drawing.Size]::new($smallWindowWidth, $smallWindowHeight)
+                    )
+                    $smallWindowBitmap.Save($smallWindowFullPath, [System.Drawing.Imaging.ImageFormat]::Png)
+                } finally {
+                    $smallWindowGraphics.Dispose()
+                    $smallWindowBitmap.Dispose()
+                }
+            } finally {
+                if ($smallWindowDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($smallWindowDpiContext)
+                }
+            }
+            $summary.smallWindowPreview = $smallWindowFullPath
+        }
+        [void][DshCaptureSmokeNative]::ResizeWindow(
+            $resultWindow,
+            $beforeWindowResize.Right - $beforeWindowResize.Left,
+            $beforeWindowResize.Bottom - $beforeWindowResize.Top
+        )
+        $summary.windowResize = $true
+        [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
+
+        # Park the real pointer away from the result cards. Otherwise a hover
+        # event can replace a programmatic selection while WM_GETTEXT polls the
+        # word card, making the assertion race with the user's cursor.
+        [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
+        Start-Sleep -Milliseconds 200
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'over')) {
+            throw 'Could not select unmatched text in the top original control.'
+        }
+        $unmatchedDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+        $unmatchedObserved = ''
+        $unmatchedReady = $false
+        while ([DateTime]::UtcNow -lt $unmatchedDeadline) {
+            $unmatchedObserved = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            $unmatchedNormalized = $unmatchedObserved.ToLowerInvariant()
+            if ($unmatchedNormalized.Contains('未找到匹配词条') -and
+                $unmatchedNormalized.Contains('未在结构化词表中找到“over”')) {
+                $unmatchedReady = $true
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $unmatchedReady) {
+            throw ('Timed out waiting for unmatched selection notice. Unified pane text: ' +
+                $unmatchedObserved.Replace([Environment]::NewLine, ' | '))
+        }
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'quick')) {
+            throw 'Could not select quick in the top original control.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'selection dictionary lookup' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            $logText = Read-LogSafe $logPath
+            return ($text.Contains('/kwɪk/') -and $text.Contains('moving fast') -and
+                $logText.Contains('section=words'))
+        }
+        $selectedText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if ($selectedText.Contains('not willing to work')) {
+            throw 'Selected word pane retained another entry.'
+        }
+        foreach ($tabTitle in @('意思拆解', '译文', '单词释义')) {
+            if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, $tabTitle)) {
+                throw "Could not switch to $tabTitle."
+            }
+            Start-Sleep -Milliseconds 100
+            $tabText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            if (-not $tabText.Contains($originalMarker)) {
+                throw "The top original disappeared while switching to $tabTitle."
+            }
+        }
+        if (-not [DshCaptureSmokeNative]::IsWindow($resultWindow)) {
+            throw 'Switching result tabs closed the unified result window.'
+        }
+
+        $japaneseOriginalMarker = '目瞑んな。'
+        $japaneseLongText = (@(1..40 | ForEach-Object { $japaneseOriginalMarker }) -join "`n")
+        $japaneseLogBefore = (Read-LogSafe $logPath).Length
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; model = 'dictionary-model'; markdown = ''
+            structured = [ordered]@{
+                sourceLanguage = 'ja'; sourceType = 'paragraph'
+                recognizedText = $japaneseLongText; translationZh = '别闭上眼睛。'
+                translationEn = 'Do not close your eyes.'
+                explanation = '「目瞑んな」是口语里的否定命令，意思是让对方不要闭眼，语气直接而急促。'
+                words = @(
+                    [ordered]@{
+                        word='目'; dictionaryForm='目'; phonetic='め'; partOfSpeech='名词'
+                        meaningsZh=@('眼，眼睛'); modelMeaningsZh=@('眼睛')
+                        dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='目'
+                    },
+                    [ordered]@{
+                        word='瞑んな'; dictionaryForm='瞑る'; phonetic='つむんな'; partOfSpeech='五段动词'
+                        meaningsZh=@('闭眼'); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='瞑る'
+                    }
+                )
+                grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'Japanese dictionary result' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($japaneseLogBefore, $currentLog.Length)).Contains(
+                ('Result panes populated for {0}: mode=structured; layout=single; words=2; meanings=1; original=True;' -f $captureId))
+        }
+        $previewFirstVisibleLine = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            $japaneseOriginalMarker
+        )
+        if ($previewFirstVisibleLine -lt 0 -or
+            -not [DshCaptureSmokeNative]::WheelDescendantByText(
+                $resultWindow,
+                $japaneseOriginalMarker,
+                -120
+            )) {
+            throw 'Could not locate or wheel-scroll the pinned original text.'
+        }
+        Start-Sleep -Milliseconds 120
+        $previewScrolledLine = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            $japaneseOriginalMarker
+        )
+        if ($previewScrolledLine -le $previewFirstVisibleLine) {
+            throw 'The pinned original text did not scroll with the mouse wheel.'
+        }
+        $originalHeightBeforeDrag = [DshCaptureSmokeNative]::GetDescendantHeightForText(
+            $resultWindow,
+            $japaneseOriginalMarker
+        )
+        $splitterLogBefore = (Read-LogSafe $logPath).Length
+        if ($originalHeightBeforeDrag -le 0 -or
+            -not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
+                $resultWindow,
+                '拖动调整原文高度',
+                72
+            )) {
+            throw 'Could not locate the original-text height splitter.'
+        }
+        Start-Sleep -Milliseconds 120
+        $originalHeightAfterDrag = [DshCaptureSmokeNative]::GetDescendantHeightForText(
+            $resultWindow,
+            $japaneseOriginalMarker
+        )
+        if ($originalHeightAfterDrag -le $originalHeightBeforeDrag) {
+            throw "The original text area did not grow: before=$originalHeightBeforeDrag after=$originalHeightAfterDrag"
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'original text resize log' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($splitterLogBefore, $currentLog.Length)).Contains(
+                'Result original text height changed'
+            )
+        }
+        $summary.originalTextWheel = $true
+        $summary.originalTextResize = $true
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '意思拆解')) {
+            throw 'Could not switch the Japanese result to the meaning tab.'
+        }
+        Start-Sleep -Milliseconds 100
+        $japaneseMeaning = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $japaneseMeaning.Contains('语气直接而急促') -or
+            $japaneseMeaning.Contains('Do not close your eyes.') -or
+            $japaneseMeaning.Contains('可理解英文')) {
+            throw ('A Japanese meaning tab contained English simplification or lacked the Chinese explanation: ' +
+                $japaneseMeaning.Replace([Environment]::NewLine, ' | '))
+        }
+
+        $longParagraph = (@(1..60 | ForEach-Object {
+            '滚动测试第{0}行：这段文字用于确认放大字号后仍可用鼠标滚轮读到内容末尾。' -f $_
+        }) -join [Environment]::NewLine)
+        $longWordMeaning = (@(1..45 | ForEach-Object {
+            '滚动测试词义第{0}行：释义较长时，隐藏滚动条也要能够继续阅读。' -f $_
+        }) -join [Environment]::NewLine)
+        $longScrollLogBefore = (Read-LogSafe $logPath).Length
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; model = 'scroll-model'; markdown = ''
+            structured = [ordered]@{
+                sourceLanguage = 'en'; sourceType = 'sentence'; recognizedText = $originalMarker
+                translationZh = $longParagraph
+                translationEn = ''; explanation = '用于验证放大字号后的长内容滚动。'
+                grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
+                words = @(
+                    [ordered]@{
+                        word='scrolling'; dictionaryForm='scrolling'; partOfSpeech='n.'
+                        meaningsZh=@($longWordMeaning); modelMeaningsZh=@()
+                        dictionarySource='ECDICT'; dictionaryHeadword='scrolling'
+                    }
+                )
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'long scroll result' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($longScrollLogBefore, $currentLog.Length)).Contains(
+                ('Result panes populated for {0}: mode=structured; layout=single; words=1; meanings=1; original=True; active=meaning.' -f $captureId)
+            )
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '译文')) {
+            throw 'Could not switch to the long translation result.'
+        }
+        Start-Sleep -Milliseconds 120
+        $translationScrollBefore = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            '滚动测试第1行'
+        )
+        if ($translationScrollBefore -lt 0 -or
+            -not [DshCaptureSmokeNative]::WheelDescendantByText(
+                $resultWindow,
+                '滚动测试第1行',
+                -120
+            )) {
+            throw 'Could not wheel-scroll long translation content.'
+        }
+        Start-Sleep -Milliseconds 120
+        $translationScrollAfter = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            '滚动测试第1行'
+        )
+        if ($translationScrollAfter -le $translationScrollBefore) {
+            throw 'Long translation content did not scroll with the mouse wheel.'
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
+            throw 'Could not switch to the long word result.'
+        }
+        Start-Sleep -Milliseconds 120
+        $wordScrollBefore = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            '滚动测试词义第1行'
+        )
+        if ($wordScrollBefore -lt 0 -or
+            -not [DshCaptureSmokeNative]::WheelDescendantByText(
+                $resultWindow,
+                '滚动测试词义第1行',
+                -120
+            )) {
+            throw 'Could not wheel-scroll long word content.'
+        }
+        Start-Sleep -Milliseconds 120
+        $wordScrollAfter = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            '滚动测试词义第1行'
+        )
+        if ($wordScrollAfter -le $wordScrollBefore) {
+            throw 'Long word content did not scroll with the mouse wheel.'
+        }
+        $summary.hiddenScrollbars = $true
+
+        $wordFailureLogBefore = (Read-LogSafe $logPath).Length
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; model = 'dictionary-model'; markdown = ''
+            wordWarning = '单词释义生成失败：模拟超时'
+            structured = [ordered]@{
+                sourceLanguage = 'ja'; sourceType = 'sentence'
+                recognizedText = '目瞑んな'; translationZh = '别闭上眼睛。'
+                explanation = '这句话是在直接要求对方不要闭眼。'
+                translationEn = ''; words = @(); grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'localized word failure state' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($wordFailureLogBefore, $currentLog.Length)).Contains(
+                ('Result panes populated for {0}: mode=structured; layout=single; words=0; meanings=1; original=True;' -f $captureId))
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
+            throw 'Could not switch to the failed word tab.'
+        }
+        Start-Sleep -Milliseconds 100
+        $failedWordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if ($failedWordText.Contains('词义还在整理中') -or
+            -not $failedWordText.Contains('没有生成可显示的词义') -or
+            -not $failedWordText.Contains('模拟超时')) {
+            throw 'The completed word request remained in a loading state.'
+        }
+
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; model = 'smoke-model'; structured = [ordered]@{ sourceType = 'mixed' }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'localized empty result state' -Condition {
+            (Read-LogSafe $logPath).Contains(
+                ('Result panes populated for {0}: mode=empty; layout=single; words=0; meanings=0; original=False; active=translation.' -f $captureId))
+        }
+        $emptyMainText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $emptyMainText.Contains('未识别到文字') -or
+            -not $emptyMainText.Contains('请重新框选更清晰、完整的单词或句子') -or
+            -not $emptyMainText.Contains('未识别到文字 · 请重新框选')) {
+            throw 'Empty result did not show a localized recovery state.'
+        }
+        $summary.emptyResultState = $true
+
+        $cancelId = 'cancel-' + [Guid]::NewGuid().ToString('N')
+        $overlayCountBefore = [regex]::Matches(
+            (Read-LogSafe $logPath),
+            'Selection overlay opened over virtual screen').Count
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'capture-request.json') -Value ([ordered]@{ id = $cancelId })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'cancellable host request overlay' -Condition {
+            [regex]::Matches(
+                (Read-LogSafe $logPath),
+                'Selection overlay opened over virtual screen').Count -gt $overlayCountBefore
+        }
+        $cancelLog = Read-LogSafe $logPath
+        $cancelMatches = [regex]::Matches(
+            $cancelLog,
+            'Selection overlay opened .*; hwnd=0x([0-9A-Fa-f]+)'
+        )
+        if ($cancelMatches.Count -eq 0) {
+            throw 'Could not locate the second selection overlay.'
+        }
+        $cancelOverlay = [IntPtr]::new(
+            [Convert]::ToInt64($cancelMatches[$cancelMatches.Count - 1].Groups[1].Value, 16)
+        )
+        [void][DshCaptureSmokeNative]::PostMessage($cancelOverlay, 0x0100, [IntPtr]0x1B, [IntPtr]0)
+        $cancelLine = Read-NextProtocolLine -Process $process -Timeout $TimeoutSeconds
+        $cancelEvent = Test-JsonEvent -Line $cancelLine -ExpectedType 'capture-cancelled'
+        if ([string]$cancelEvent.id -ne $cancelId) {
+            throw "Capture cancellation id mismatch: $cancelLine"
+        }
+        $summary.cancelledRequestEvent = $true
+
+        $summary.capture = $captureLine
+        $summary.unifiedResultTextBytes = [System.Text.Encoding]::UTF8.GetByteCount($allText)
+        $summary.selectionLookupMatched = $true
+        $summary.selectionLookupNotFound = $true
+        $summary.singleResultWindow = $true
+        $summary.tabbedPanes = $true
+        if ((Read-LogSafe $logPath).Contains('Unhandled UI callback error')) {
+            throw 'A UI callback raised an unhandled error during the interaction smoke.'
+        }
+        $summary.uiResult = 'single resizable result window, pinned original, tabbed translation/words/meaning, and lookup update passed'
+    }
+
+    $sentinelPaths = @(
+        (Join-Path $stateDir 'helper-exit'),
+        (Join-Path $stateDir 'exit.control'),
+        (Join-Path $stateDir 'exit')
+    )
+    foreach ($sentinelPath in $sentinelPaths) { Write-Utf8TextAtomic $sentinelPath '' }
+    $summary.firstExit = Read-NextProtocolLine $process $TimeoutSeconds
+    [void](Test-JsonEvent $summary.firstExit 'exit')
+    Complete-HelperRun $currentRecord $TimeoutSeconds
+    Wait-Until -Timeout $TimeoutSeconds -Description 'sentinel cleanup' -Condition {
+        foreach ($sentinelPath in $sentinelPaths) {
+            if ([System.IO.File]::Exists($sentinelPath)) { return $false }
+        }
+        return $true
+    }
+    $summary.sentinelsRemoved = $true
+
+    $currentRecord = Start-HelperProcess $startInfo $helperRuns
+    $process = $currentRecord.Process
+    $summary.restartAfterSentinels = Read-NextProtocolLine $process $TimeoutSeconds
+    [void](Test-JsonEvent $summary.restartAfterSentinels 'ready')
+    Start-Sleep -Milliseconds 650
+    if ($process.HasExited) { throw 'Restart exited immediately after sentinel shutdown.' }
+
+    Write-Utf8JsonAtomic $controlPath ([ordered]@{ action = 'exit' })
+    $summary.secondExit = Read-NextProtocolLine $process $TimeoutSeconds
+    [void](Test-JsonEvent $summary.secondExit 'exit')
+    Complete-HelperRun $currentRecord $TimeoutSeconds
+    if ([System.IO.File]::Exists($controlPath)) { throw 'Exit control file remained.' }
+    $summary.controlExit = $true
+
+    $currentRecord = Start-HelperProcess $startInfo $helperRuns
+    $process = $currentRecord.Process
+    [void](Test-JsonEvent (Read-NextProtocolLine $process $TimeoutSeconds) 'ready')
+    Start-Sleep -Milliseconds 650
+    if ($process.HasExited) { throw 'Restart after exit control exited immediately.' }
+    $summary.restartAfterExit = $true
+
+    Write-Utf8JsonAtomic $controlPath ([ordered]@{ action = 'hotkey'; hotkey = $restartHotkey })
+    $restartEvent = Test-JsonEvent (Read-NextProtocolLine $process $TimeoutSeconds) 'hotkey'
+    if ([string]$restartEvent.hotkey -ne $restartHotkey) { throw 'Restart hotkey mismatch.' }
+    Wait-Until -Timeout $TimeoutSeconds -Description 'restart hotkey consumption' -Condition { -not [System.IO.File]::Exists($controlPath) }
+
+    Write-Utf8TextAtomic (Join-Path $stateDir 'exit') ''
+    $summary.thirdExit = Read-NextProtocolLine $process $TimeoutSeconds
+    [void](Test-JsonEvent $summary.thirdExit 'exit')
+    Complete-HelperRun $currentRecord $TimeoutSeconds
+    if ([System.IO.File]::Exists((Join-Path $stateDir 'exit'))) { throw 'Exit sentinel remained.' }
+
+    foreach ($preservedPath in @(
+        (Join-Path $stateDir 'helper-config.json'),
+        (Join-Path $stateDir 'settings.json'),
+        (Join-Path $stateDir 'user-state.json')
+    )) {
+        if (-not [System.IO.File]::Exists($preservedPath)) { throw "User state removed: $preservedPath" }
+    }
+    $summary.userStatePreserved = $true
+    $summary.exitCode = $currentRecord.Process.ExitCode
+    $summary.log = Read-LogSafe $logPath
+    if ($summary.log.Contains('Result bubble cleanup failed') -or
+        $summary.log.Contains('Unhandled UI callback error')) {
+        throw 'A result window cleanup callback raised an unhandled error.'
+    }
+    $summary.passed = $true
+    $succeeded = $true
+    $summary | ConvertTo-Json -Depth 6
+} catch {
+    [pscustomobject]@{
+        passed = $false
+        error = $_.Exception.Message
+        stateDir = $stateDir
+        log = Read-LogSafe $logPath
+    } | ConvertTo-Json -Depth 4
+    throw
+} finally {
+    foreach ($record in $helperRuns) {
+        $process = $record.Process
+        if ($null -ne $process -and -not $process.HasExited) {
+            try { $process.Kill(); $process.WaitForExit(3000) | Out-Null } catch {}
+        }
+        if ($null -ne $process) { $process.Dispose() }
+    }
+    if ($succeeded) {
+        $resolvedState = [System.IO.Path]::GetFullPath($stateDir)
+        $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+        if ($resolvedState.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -and
+            [System.IO.Path]::GetFileName($resolvedState).StartsWith('dsh-capture-smoke-')) {
+            Remove-Item -LiteralPath $resolvedState -Recurse -Force
+        }
+    }
+}

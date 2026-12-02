@@ -1,0 +1,4935 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+Persistent Windows screenshot selection helper for the DSH control panel.
+
+.DESCRIPTION
+The helper owns a global hotkey and a small WinForms message loop. It captures
+the physical virtual desktop before showing its own overlay, lets the user drag
+a rectangle, saves a PNG, and emits line-delimited JSON events on stdout.
+Diagnostics are written only to helper.log inside StateDir.
+
+Protocol stdout:
+  {"type":"ready","hotkey":"Ctrl+Alt+D"}
+  {"type":"hotkey","hotkey":"Ctrl+Alt+Shift+F11"} (runtime re-registration)
+  {"type":"capture","id":"...","path":"...","width":N,"height":N}
+  {"type":"exit"}
+
+State files:
+  helper-config.json     {"hotkey":"Ctrl+Alt+D","showBubble":true}
+  capture-request.json   {"id":"request-id"} (optional host-initiated capture)
+  helper-control.json    {"action":"exit"} or {"action":"hotkey","hotkey":"..."}
+  helper-exit            Empty sentinel file (also accepts "exit" and "exit.control")
+  <id>.request.json      Metadata written after a successful selection
+  result-<id>.json       Written by the host after analysis
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, Position = 0)]
+    [ValidateNotNullOrEmpty()]
+    [string]$StateDir,
+
+    [ValidateNotNullOrEmpty()]
+    [string]$Hotkey = 'Ctrl+Alt+D'
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+try {
+    [Console]::OutputEncoding = $script:Utf8NoBom
+    $OutputEncoding = $script:Utf8NoBom
+} catch {
+    # Console encoding changes can be unavailable when no console is attached.
+}
+
+if (-not [System.IO.Path]::IsPathRooted($StateDir)) {
+    $StateDir = Join-Path (Get-Location).ProviderPath $StateDir
+}
+$script:StateDir = [System.IO.Path]::GetFullPath($StateDir)
+$script:LogPath = Join-Path $script:StateDir 'helper.log'
+$script:ConfigPath = Join-Path $script:StateDir 'helper-config.json'
+$script:ControlPath = Join-Path $script:StateDir 'helper-control.json'
+$script:CaptureRequestPath = Join-Path $script:StateDir 'capture-request.json'
+
+$script:ShuttingDown = $false
+$script:ExitEmitted = $false
+$script:HotkeyWindow = $null
+$script:HotkeyRegistered = $false
+$script:ActiveHotkey = $null
+$script:ActiveBinding = $null
+$script:ShowBubble = $true
+$script:HoverLookupEnabled = $true
+$script:SelectionLookupEnabled = $true
+$script:ResultFontScale = 110
+$script:ConfigSignature = $null
+$script:ControlSignature = $null
+$script:CaptureRequestSignature = $null
+$script:SelectionForm = $null
+$script:SelectionState = $null
+$script:ResultWindows = @{}
+$script:ResultPending = @{}
+$script:ResultErrorSignatures = @{}
+$script:ApplicationContext = $null
+$script:HousekeepingTimer = $null
+
+try {
+    [System.IO.Directory]::CreateDirectory($script:StateDir) | Out-Null
+} catch {
+    [Console]::Error.WriteLine("Unable to create screenshot state directory: $($_.Exception.Message)")
+    exit 1
+}
+
+function Write-Log {
+    param(
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'DEBUG')]
+        [string]$Level = 'INFO',
+        [string]$Message,
+        [System.Exception]$Exception
+    )
+
+    $line = '{0} [{1}] {2}' -f (Get-Date).ToString('o'), $Level, (([string]$Message) -replace "`r`n|`n|`r", ' | ')
+    if ($null -ne $Exception) {
+        $exceptionText = $Exception.ToString() -replace "`r`n|`n|`r", ' | '
+        $line = '{0} :: {1}' -f $line, $exceptionText
+    }
+
+    try {
+        [System.IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, $script:Utf8NoBom)
+    } catch {
+        # Logging must never interfere with the protocol or UI.
+    }
+}
+
+function Write-ProtocolEvent {
+    param([System.Collections.IDictionary]$Payload)
+
+    if ($script:ExitEmitted) {
+        return
+    }
+
+    try {
+        $json = $Payload | ConvertTo-Json -Compress -Depth 6
+        [Console]::Out.WriteLine($json)
+        [Console]::Out.Flush()
+    } catch {
+        Write-Log -Level ERROR -Message 'Failed to write a protocol event.' -Exception $_.Exception
+    }
+}
+
+function Get-ObjectProperty {
+    param(
+        $InputObject,
+        [string]$Name
+    )
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
+function Get-FileSignature {
+    param([string]$Path)
+
+    try {
+        $item = [System.IO.FileInfo]::new($Path)
+        if (-not $item.Exists) {
+            return $null
+        }
+        return '{0}:{1}' -f $item.LastWriteTimeUtc.Ticks, $item.Length
+    } catch {
+        return $null
+    }
+}
+
+function Read-Utf8JsonFile {
+    param([string]$Path)
+
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $reader = [System.IO.StreamReader]::new($stream, $script:Utf8NoBom, $true)
+        $text = $reader.ReadToEnd()
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            throw "JSON file is empty: $Path"
+        }
+        return ConvertFrom-Json -InputObject $text
+    } finally {
+        if ($null -ne $reader) {
+            $reader.Dispose()
+        } elseif ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+}
+
+function Write-Utf8JsonFileAtomic {
+    param(
+        [string]$Path,
+        $Value
+    )
+
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    [System.IO.Directory]::CreateDirectory($directory) | Out-Null
+    $temporaryPath = '{0}.{1}.tmp' -f $Path, [Guid]::NewGuid().ToString('N')
+    $backupPath = '{0}.{1}.bak' -f $Path, [Guid]::NewGuid().ToString('N')
+    $json = $Value | ConvertTo-Json -Depth 8
+    try {
+        [System.IO.File]::WriteAllText($temporaryPath, $json, $script:Utf8NoBom)
+        if ([System.IO.File]::Exists($Path)) {
+            [System.IO.File]::Replace($temporaryPath, $Path, $backupPath, $true)
+        } else {
+            [System.IO.File]::Move($temporaryPath, $Path)
+        }
+    } finally {
+        try {
+            if ([System.IO.File]::Exists($temporaryPath)) {
+                [System.IO.File]::Delete($temporaryPath)
+            }
+            if ([System.IO.File]::Exists($backupPath)) {
+                [System.IO.File]::Delete($backupPath)
+            }
+        } catch {
+            # A leftover temp or backup file is harmless and can be inspected later.
+        }
+    }
+}
+
+function Consume-Utf8JsonFile {
+    param([string]$Path)
+
+    if (-not [System.IO.File]::Exists($Path)) {
+        return $null
+    }
+
+    $consumedPath = '{0}.{1}.consumed' -f $Path, [Guid]::NewGuid().ToString('N')
+    try {
+        # Rename first so exactly one poll can claim a command. The host can then
+        # publish the next command without an old action being processed twice.
+        [System.IO.File]::Move($Path, $consumedPath)
+    } catch {
+        if (-not [System.IO.File]::Exists($Path)) {
+            return $null
+        }
+        throw
+    }
+
+    try {
+        return Read-Utf8JsonFile -Path $consumedPath
+    } finally {
+        try {
+            [System.IO.File]::Delete($consumedPath)
+        } catch {
+            Write-Log -Level WARN -Message "Could not delete consumed control file $consumedPath." -Exception $_.Exception
+        }
+    }
+}
+
+function ConvertTo-SafeDisplayText {
+    param($Value)
+
+    if ($null -eq $Value) {
+        return ''
+    }
+
+    $text = [string]$Value
+    return ($text -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', '')
+}
+
+function Limit-DisplayText {
+    param(
+        $Value,
+        [int]$MaximumLength = 200000
+    )
+
+    $text = ConvertTo-SafeDisplayText $Value
+    if ($MaximumLength -lt 1 -or $text.Length -le $MaximumLength) {
+        return $text
+    }
+    return $text.Substring(0, $MaximumLength)
+}
+
+function ConvertTo-SafeSingleLineText {
+    param(
+        $Value,
+        [int]$MaximumLength = 500
+    )
+
+    $text = Limit-DisplayText -Value $Value -MaximumLength $MaximumLength
+    return ($text -replace '\s+', ' ').Trim()
+}
+
+function Get-ResultArrayProperty {
+    param(
+        $InputObject,
+        [string]$Name
+    )
+
+    $value = Get-ObjectProperty -InputObject $InputObject -Name $Name
+    if ($null -eq $value) {
+        return @()
+    }
+    return @($value)
+}
+
+function Get-FirstDisplayText {
+    param([object[]]$Values)
+
+    foreach ($value in @($Values)) {
+        $text = Limit-DisplayText $value
+        if (-not [string]::IsNullOrWhiteSpace($text)) {
+            return $text.Trim()
+        }
+    }
+    return ''
+}
+
+function Test-WindowsDarkApps {
+    try {
+        $personalize = Get-ItemProperty `
+            -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' `
+            -Name 'AppsUseLightTheme' `
+            -ErrorAction Stop
+        return [int]$personalize.AppsUseLightTheme -eq 0
+    } catch {
+        return $false
+    }
+}
+
+function Get-CardPalette {
+    if (Test-WindowsDarkApps) {
+        return @{
+            Surface      = [System.Drawing.Color]::FromArgb(30, 34, 42)
+            SurfaceMuted = [System.Drawing.Color]::FromArgb(37, 43, 53)
+            Header       = [System.Drawing.Color]::FromArgb(35, 40, 49)
+            Border       = [System.Drawing.Color]::FromArgb(69, 80, 96)
+            Primary      = [System.Drawing.Color]::FromArgb(96, 165, 250)
+            PrimaryHover = [System.Drawing.Color]::FromArgb(59, 130, 246)
+            PrimarySoft  = [System.Drawing.Color]::FromArgb(31, 58, 95)
+            Text         = [System.Drawing.Color]::FromArgb(241, 245, 249)
+            TextMuted    = [System.Drawing.Color]::FromArgb(174, 185, 201)
+            TextFaint    = [System.Drawing.Color]::FromArgb(132, 146, 164)
+            Hover        = [System.Drawing.Color]::FromArgb(51, 61, 75)
+            Pressed      = [System.Drawing.Color]::FromArgb(60, 72, 88)
+            Success      = [System.Drawing.Color]::FromArgb(74, 222, 128)
+            Warning      = [System.Drawing.Color]::FromArgb(251, 191, 36)
+            Error        = [System.Drawing.Color]::FromArgb(248, 113, 113)
+        }
+    }
+    return @{
+        Surface      = [System.Drawing.Color]::FromArgb(255, 255, 255)
+        SurfaceMuted = [System.Drawing.Color]::FromArgb(248, 250, 252)
+        Header       = [System.Drawing.Color]::FromArgb(248, 250, 252)
+        Border       = [System.Drawing.Color]::FromArgb(220, 229, 240)
+        Primary      = [System.Drawing.Color]::FromArgb(37, 99, 235)
+        PrimaryHover = [System.Drawing.Color]::FromArgb(29, 78, 216)
+        PrimarySoft  = [System.Drawing.Color]::FromArgb(239, 246, 255)
+        Text         = [System.Drawing.Color]::FromArgb(31, 41, 55)
+        TextMuted    = [System.Drawing.Color]::FromArgb(100, 116, 139)
+        TextFaint    = [System.Drawing.Color]::FromArgb(148, 163, 184)
+        Hover        = [System.Drawing.Color]::FromArgb(238, 243, 249)
+        Pressed      = [System.Drawing.Color]::FromArgb(226, 232, 240)
+        Success      = [System.Drawing.Color]::FromArgb(21, 128, 61)
+        Warning      = [System.Drawing.Color]::FromArgb(180, 83, 9)
+        Error        = [System.Drawing.Color]::FromArgb(180, 35, 24)
+    }
+}
+
+function Set-ResultWindowTopMost {
+    param([System.Windows.Forms.Form]$Form)
+
+    if ($null -eq $Form -or $Form.IsDisposed) { return }
+    try {
+        # HWND_TOPMOST with NOMOVE|NOSIZE|NOACTIVATE. Reapplying this after
+        # companion cards appear keeps the main DSH translation visible even
+        # when the foreground application also uses a topmost window.
+        [void][DshCapture.NativeMethods]::SetWindowPos(
+            $Form.Handle,
+            [IntPtr]::new(-1),
+            0,
+            0,
+            0,
+            0,
+            0x0001 -bor 0x0002 -bor 0x0010
+        )
+    } catch {
+        Write-Log -Level WARN -Message "Unable to keep result window $($Form.Text) topmost." -Exception $_.Exception
+    }
+}
+
+function New-CardIconButton {
+    param(
+        [string]$Text,
+        [string]$AccessibleName,
+        [System.Drawing.Color]$SurfaceColor
+    )
+
+    $palette = Get-CardPalette
+    $button = [DshCapture.ResultPillButton]::new()
+    $button.Text = $Text
+    $button.AccessibleName = $AccessibleName
+    $button.BackColor = $SurfaceColor
+    $button.ForeColor = $palette.TextMuted
+    $button.FillColor = $SurfaceColor
+    $button.HoverFillColor = $palette.Hover
+    $button.PressedFillColor = $palette.Pressed
+    $button.CaptionColor = $palette.TextMuted
+    $button.CornerRadius = 9
+    $button.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 10, [System.Drawing.FontStyle]::Regular)
+    $button.TabStop = $true
+    return $button
+}
+
+function Set-ResultOriginalExpanded {
+    param(
+        [hashtable]$State,
+        [bool]$Expanded
+    )
+
+    if ($null -eq $State) { return }
+    $State.OriginalExpanded = $Expanded
+    $State.OriginalBody.Visible = $Expanded
+    if ($null -ne $State.OriginalSplitter) {
+        $State.OriginalSplitter.Visible = $Expanded
+    }
+    if ($null -ne $State.OriginalRowStyle) {
+        $State.OriginalRowStyle.SizeType = [System.Windows.Forms.SizeType]::Absolute
+        $State.OriginalRowStyle.Height = if ($Expanded) {
+            [Math]::Max(56, [int]$State.OriginalHeight)
+        } else {
+            0
+        }
+    }
+    if ($null -ne $State.OriginalSplitterRowStyle) {
+        $State.OriginalSplitterRowStyle.SizeType = [System.Windows.Forms.SizeType]::Absolute
+        $State.OriginalSplitterRowStyle.Height = if ($Expanded) { 9 } else { 0 }
+    }
+}
+
+function Apply-ResultInteractionSettings {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState) { return }
+    $ResultState.SyncingInteractionSettings = $true
+    try {
+        if ($null -ne $ResultState.HoverToggle) {
+            $ResultState.HoverToggle.Checked = [bool]$ResultState.HoverLookupEnabled
+        }
+        if ($null -ne $ResultState.SelectionToggle) {
+            $ResultState.SelectionToggle.Checked = [bool]$ResultState.SelectionLookupEnabled
+        }
+        if ($null -ne $ResultState.FontScaleLabel) {
+            $ResultState.FontScaleLabel.Text = '{0}%' -f [int]$ResultState.FontScale
+        }
+        Apply-ResultFontScale -ResultState $ResultState
+    } finally {
+        $ResultState.SyncingInteractionSettings = $false
+    }
+}
+
+function Update-ResultRichTextScale {
+    param([hashtable]$ResultState, [double]$Factor)
+
+    if ($null -eq $ResultState) { return }
+    foreach ($definition in @(
+        [pscustomobject]@{
+            Body = $ResultState.WordBody
+            Text = [string]$ResultState.WordRichText
+            Kind = 'words'
+        },
+        [pscustomobject]@{
+            Body = $ResultState.MeaningBody
+            Text = [string]$ResultState.MeaningRichText
+            Kind = 'grammar'
+        }
+    )) {
+        $body = $definition.Body
+        if ($null -eq $body -or $body.IsDisposed -or [string]::IsNullOrWhiteSpace($definition.Text)) {
+            continue
+        }
+        $visibleCharacter = [Math]::Max(0, [int]$body.GetCharIndexFromPosition(
+            [System.Drawing.Point]::new(0, 0)
+        ))
+        $body.Rtf = ConvertTo-SideCardRtf `
+            -Kind $definition.Kind `
+            -BodyText $definition.Text `
+            -Scale $Factor
+        $body.SelectionStart = [Math]::Min($visibleCharacter, $body.TextLength)
+        $body.SelectionLength = 0
+        $body.ScrollToCaret()
+    }
+}
+
+function Resize-ResultChromeForScale {
+    param([hashtable]$ResultState, [double]$Factor)
+
+    if ($null -eq $ResultState) { return }
+    $contentWidth = if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
+        [Math]::Max(1, $ResultState.Form.ClientSize.Width - 14)
+    } else {
+        966
+    }
+
+    $tabHeight = 30
+    $tabRequiredWidth = 24
+    if ($null -ne $ResultState.PaneButtons) {
+        foreach ($button in @($ResultState.PaneButtons.Values)) {
+            if ($null -eq $button -or $button.IsDisposed) { continue }
+            $textSize = [System.Windows.Forms.TextRenderer]::MeasureText(
+                [string]$button.Text,
+                $button.Font,
+                [System.Drawing.Size]::new(4096, 4096),
+                [System.Windows.Forms.TextFormatFlags]::NoPadding -bor
+                    [System.Windows.Forms.TextFormatFlags]::SingleLine
+            )
+            $button.Width = [Math]::Max(82, [int]$textSize.Width + 26)
+            $button.Height = [Math]::Max(30, [int]$textSize.Height + 10)
+            $tabHeight = [Math]::Max($tabHeight, [int]$button.Height)
+            $tabRequiredWidth += [int]$button.Width + [int]$button.Margin.Right
+        }
+    }
+    if ($null -ne $ResultState.TabRowStyle) {
+        $ResultState.TabRowStyle.Height = $tabHeight + 10
+    }
+
+    if ($null -ne $ResultState.Footer -and $null -ne $ResultState.Status -and
+        $null -ne $ResultState.Model -and $null -ne $ResultState.Copy) {
+        $statusTop = 7
+        $modelHeight = [Math]::Max(18, [int]$ResultState.Model.Font.Height + 3)
+        $copyTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
+            [string]$ResultState.Copy.Text,
+            $ResultState.Copy.Font,
+            [System.Drawing.Size]::new(4096, 4096),
+            [System.Windows.Forms.TextFormatFlags]::NoPadding -bor
+                [System.Windows.Forms.TextFormatFlags]::SingleLine
+        )
+        $copyHeight = [Math]::Max(34, [int]$copyTextSize.Height + 12)
+        $copyWidth = [Math]::Max(103, [int]$copyTextSize.Width + 26)
+        $copyLeft = [Math]::Max(130, $contentWidth - 13 - $copyWidth)
+        $statusWidth = [Math]::Max(80, $copyLeft - 24)
+        $statusTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
+            [string]$ResultState.Status.Text,
+            $ResultState.Status.Font,
+            [System.Drawing.Size]::new($statusWidth, 240),
+            [System.Windows.Forms.TextFormatFlags]::WordBreak
+        )
+        $statusHeight = [Math]::Max(
+            20,
+            [Math]::Max([int]$ResultState.Status.Font.Height + 4, [int]$statusTextSize.Height + 2)
+        )
+        $footerHeight = [Math]::Max(
+            58,
+            [Math]::Max($statusTop + $statusHeight + 1 + $modelHeight + 7, $copyHeight + 12)
+        )
+        $ResultState.Footer.Height = $footerHeight
+        $ResultState.Status.AutoEllipsis = $false
+        $ResultState.Status.Bounds = [System.Drawing.Rectangle]::new(
+            13, $statusTop, $statusWidth, $statusHeight
+        )
+        $ResultState.Model.Bounds = [System.Drawing.Rectangle]::new(
+            13, $statusTop + $statusHeight + 1, $statusWidth, $modelHeight
+        )
+        $ResultState.Copy.Bounds = [System.Drawing.Rectangle]::new(
+            $copyLeft,
+            [Math]::Max(6, [int](($footerHeight - $copyHeight) / 2)),
+            $copyWidth,
+            $copyHeight
+        )
+        if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
+            $baseMinimumHeight = 420
+            $scaledMinimumHeight = $baseMinimumHeight +
+                [Math]::Max(0, $footerHeight - 58) +
+                [Math]::Max(0, ($tabHeight - 30))
+            $minimumWidth = [Math]::Max(560, $tabRequiredWidth)
+            $ResultState.Form.MinimumSize = [System.Drawing.Size]::new(
+                $minimumWidth,
+                $scaledMinimumHeight
+            )
+            if ($ResultState.Form.Height -lt $scaledMinimumHeight) {
+                $ResultState.Form.Height = $scaledMinimumHeight
+            }
+            Set-FormInsideBounds `
+                -Form $ResultState.Form `
+                -VirtualBounds $ResultState.VirtualBounds
+        }
+    }
+}
+
+function Apply-ResultFontScale {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState) { return }
+    $scale = if ($null -ne $ResultState.FontScale) {
+        [Math]::Min(160, [Math]::Max(80, [int]$ResultState.FontScale))
+    } else {
+        [Math]::Min(160, [Math]::Max(80, [int]$script:ResultFontScale))
+    }
+    $ResultState.FontScale = $scale
+    $factor = $scale / 100.0
+    if ($null -ne $ResultState.Body) {
+        $ResultState.Body.Font = [System.Drawing.Font]::new(
+            'Segoe UI Semibold',
+            [single](11 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
+    if ($null -ne $ResultState.WordBody) {
+        $ResultState.WordBody.Font = [System.Drawing.Font]::new(
+            'Segoe UI',
+            [single](9.5 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
+    if ($null -ne $ResultState.MeaningBody) {
+        $ResultState.MeaningBody.Font = [System.Drawing.Font]::new(
+            'Segoe UI',
+            [single](9.5 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
+    if ($null -ne $ResultState.OriginalBody) {
+        $ResultState.OriginalBody.Font = [System.Drawing.Font]::new(
+            'Segoe UI',
+            [single](10 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
+    if ($null -ne $ResultState.PaneButtons) {
+        foreach ($button in @($ResultState.PaneButtons.Values)) {
+            if ($null -ne $button -and -not $button.IsDisposed) {
+                $button.Font = [System.Drawing.Font]::new(
+                    'Segoe UI Semibold',
+                    [single](9 * $factor),
+                    [System.Drawing.FontStyle]::Regular
+                )
+            }
+        }
+    }
+    if ($null -ne $ResultState.Status) {
+        $ResultState.Status.Font = [System.Drawing.Font]::new(
+            'Segoe UI',
+            [single](9 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
+    if ($null -ne $ResultState.Model) {
+        $ResultState.Model.Font = [System.Drawing.Font]::new(
+            'Segoe UI',
+            [single](8 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
+    if ($null -ne $ResultState.WordSourceLayout) {
+        Set-ResultWordSources `
+            -ResultState $ResultState `
+            -Entries @($ResultState.WordEntries)
+    }
+    Update-ResultRichTextScale -ResultState $ResultState -Factor $factor
+    Resize-ResultChromeForScale -ResultState $ResultState -Factor $factor
+}
+
+function ConvertTo-RtfEscapedText {
+    param([string]$Text)
+
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($character in $Text.ToCharArray()) {
+        $code = [int]$character
+        switch ($code) {
+            9 { [void]$builder.Append('\tab ') }
+            10 { [void]$builder.Append('\line ') }
+            13 { }
+            92 { [void]$builder.Append('\\') }
+            123 { [void]$builder.Append('\{') }
+            125 { [void]$builder.Append('\}') }
+            default {
+                if ($code -gt 127) {
+                    $signedCode = if ($code -gt 32767) { $code - 65536 } else { $code }
+                    [void]$builder.Append(('\u{0}?' -f $signedCode))
+                } else {
+                    [void]$builder.Append($character)
+                }
+            }
+        }
+    }
+    return $builder.ToString()
+}
+
+function ConvertTo-SideCardRtf {
+    param(
+        [ValidateSet('words', 'grammar')]
+        [string]$Kind,
+        [string]$BodyText,
+        [hashtable]$Palette = (Get-CardPalette),
+        [double]$Scale = 1.0
+    )
+
+    function Get-RtfColor {
+        param([System.Drawing.Color]$Color)
+        return ('\red{0}\green{1}\blue{2}' -f $Color.R, $Color.G, $Color.B)
+    }
+
+    function Get-RtfFontSize {
+        param([int]$HalfPoints)
+        $safeScale = [Math]::Min(1.6, [Math]::Max(0.8, $Scale))
+        return [Math]::Max(8, [int][Math]::Round($HalfPoints * $safeScale))
+    }
+
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('{\rtf1\ansi\ansicpg65001\deff0')
+    [void]$builder.Append('{\fonttbl{\f0 Segoe UI;}{\f1 Segoe UI Semibold;}}')
+    $colorEntries = @(
+        (Get-RtfColor $Palette.Text),
+        (Get-RtfColor $Palette.TextMuted),
+        (Get-RtfColor $Palette.Primary),
+        (Get-RtfColor $Palette.TextFaint),
+        (Get-RtfColor $Palette.Border),
+        (Get-RtfColor ([System.Drawing.Color]::White))
+    )
+    [void]$builder.Append('{\colortbl ;' + ($colorEntries -join ';') + ';}')
+    [void]$builder.Append(('\viewkind4\uc1\pard\f0\fs{0}\cf1 ' -f (Get-RtfFontSize 19)))
+
+    foreach ($line in @((ConvertTo-SafeDisplayText $BodyText) -split '\r?\n')) {
+        $trimmed = $line.Trim()
+        $escaped = ConvertTo-RtfEscapedText -Text $line
+        if ([string]::IsNullOrWhiteSpace($trimmed)) {
+            [void]$builder.Append('\par')
+            continue
+        }
+        if ($Kind -eq 'words' -and $trimmed.StartsWith('来源：')) {
+            $sourceName = $trimmed.Substring(3).Trim()
+            $sourceLabel = ConvertTo-RtfEscapedText -Text '词典来源：'
+            $escapedSourceName = ConvertTo-RtfEscapedText -Text $sourceName
+            [void]$builder.Append(
+                ('\pard\sb40\sa40\f0\fs{0}\cf2 ' -f (Get-RtfFontSize 17)) +
+                $sourceLabel + ' '
+            )
+            [void]$builder.Append(('\f1\fs{0}\cf6\highlight3  ' -f (Get-RtfFontSize 17)))
+            [void]$builder.Append($escapedSourceName)
+            [void]$builder.Append('  \highlight0\par')
+            continue
+        }
+        $style = ('\f0\fs{0}\cf1\highlight0' -f (Get-RtfFontSize 19))
+        if ($trimmed.StartsWith('─')) {
+            $style = ('\f0\fs{0}\cf5\highlight0' -f (Get-RtfFontSize 10))
+        } elseif ($trimmed.StartsWith('◆')) {
+            $style = ('\f1\fs{0}\cf3\highlight0' -f (Get-RtfFontSize 21))
+        } elseif ($Kind -eq 'words' -and $trimmed.StartsWith('英文释义：')) {
+            $style = ('\f0\fs{0}\cf2\i\highlight0' -f (Get-RtfFontSize 17))
+        } elseif ($Kind -eq 'words' -and $trimmed -eq '模型语境补充：') {
+            $style = ('\f1\fs{0}\cf3\highlight0' -f (Get-RtfFontSize 18))
+        } elseif ($Kind -eq 'grammar' -and $line -match '^\d+\.\s') {
+            $style = ('\f1\fs{0}\cf1\highlight0' -f (Get-RtfFontSize 21))
+        } elseif ($trimmed -eq '语义块与用法' -or $trimmed -eq '理解提醒') {
+            $style = ('\f1\fs{0}\cf3\highlight0' -f (Get-RtfFontSize 20))
+        } elseif ($Kind -eq 'grammar' -and $line -match '^\s+') {
+            $style = ('\f0\fs{0}\cf2\highlight0' -f (Get-RtfFontSize 18))
+        }
+        [void]$builder.Append($style)
+        [void]$builder.Append($(if ($trimmed.StartsWith('─')) { '\pard\sb80\sa80 ' } else { '\pard\sb40\sa40 ' }))
+        [void]$builder.Append($escaped)
+        [void]$builder.Append('\par')
+    }
+    [void]$builder.Append('}')
+    return $builder.ToString()
+}
+
+function ConvertTo-WordCardText {
+    param(
+        [object[]]$Entries,
+        [switch]$OmitSourceLabels
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $accepted = 0
+    foreach ($entry in @($Entries)) {
+        if ($accepted -ge 80 -or $null -eq $entry) {
+            break
+        }
+
+        if ($entry -is [string] -or $entry -is [ValueType]) {
+            $scalarText = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 600
+            if ([string]::IsNullOrWhiteSpace($scalarText)) {
+                continue
+            }
+            if ($lines.Count -gt 0) {
+                [void]$lines.Add(('─' * 24))
+                [void]$lines.Add('')
+            }
+            [void]$lines.Add(('◆ {0}' -f $scalarText))
+            $accepted++
+            continue
+        }
+
+        $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'word') -MaximumLength 300
+        $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'phonetic') -MaximumLength 300
+        $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'partOfSpeech') -MaximumLength 200
+        $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $entry -Name 'definitionEn') -MaximumLength 2000
+        $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'dictionarySource') -MaximumLength 2000
+        $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'dictionaryAttribution') -MaximumLength 2000
+        $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'dictionaryHeadword') -MaximumLength 300
+        $meanings = Get-ResultArrayProperty -InputObject $entry -Name 'meaningsZh'
+        $modelMeanings = Get-ResultArrayProperty -InputObject $entry -Name 'modelMeaningsZh'
+
+        $headerParts = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace($word)) { [void]$headerParts.Add($word) }
+        if (-not [string]::IsNullOrWhiteSpace($dictionaryHeadword) -and
+            $dictionaryHeadword -ne $word) {
+            [void]$headerParts.Add(('→ {0}' -f $dictionaryHeadword))
+        }
+        if (-not [string]::IsNullOrWhiteSpace($phonetic)) { [void]$headerParts.Add(('/{0}/' -f $phonetic.Trim('/'))) }
+        if (-not [string]::IsNullOrWhiteSpace($partOfSpeech)) { [void]$headerParts.Add(('[{0}]' -f $partOfSpeech)) }
+        if ($headerParts.Count -eq 0 -and [string]::IsNullOrWhiteSpace($definitionEn) -and $meanings.Count -eq 0) {
+            continue
+        }
+
+        if ($lines.Count -gt 0) {
+            [void]$lines.Add(('─' * 24))
+            [void]$lines.Add('')
+        }
+        [void]$lines.Add(('◆ {0}' -f ($headerParts -join '  ')))
+        if (-not $OmitSourceLabels -and -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
+            [void]$lines.Add(('  来源：{0}' -f $dictionarySource.Trim()))
+        }
+        $meaningCount = 0
+        foreach ($meaning in $meanings) {
+            if ($meaningCount -ge 20) { break }
+            $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
+            if ([string]::IsNullOrWhiteSpace($meaningText)) {
+                continue
+            }
+            $meaningLineIndex = 0
+            foreach ($meaningLine in @($meaningText.Trim() -split '\r?\n')) {
+                if ($meaningLineIndex -eq 0) {
+                    [void]$lines.Add(('  {0}. {1}' -f ($meaningCount + 1), $meaningLine.TrimEnd()))
+                } else {
+                    [void]$lines.Add(('     {0}' -f $meaningLine.TrimEnd()))
+                }
+                $meaningLineIndex++
+            }
+            $meaningCount++
+        }
+        if (-not [string]::IsNullOrWhiteSpace($definitionEn)) {
+            [void]$lines.Add(('  英文释义：{0}' -f $definitionEn.Trim()))
+        }
+        if (@($modelMeanings).Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
+            [void]$lines.Add('  模型语境补充：')
+            $modelMeaningCount = 0
+            foreach ($modelMeaning in $modelMeanings) {
+                if ($modelMeaningCount -ge 4) { break }
+                $modelMeaningText = Limit-DisplayText -Value $modelMeaning -MaximumLength 1000
+                if ([string]::IsNullOrWhiteSpace($modelMeaningText)) { continue }
+                [void]$lines.Add(('  · {0}' -f $modelMeaningText.Trim()))
+                $modelMeaningCount++
+            }
+        }
+        $accepted++
+    }
+
+    return (($lines -join [Environment]::NewLine).Trim())
+}
+
+function ConvertTo-GrammarCardText {
+    param(
+        [object[]]$Grammar,
+        [object[]]$Collocations,
+        [object[]]$Pitfalls,
+        [string]$TranslationEn,
+        [string]$Explanation,
+        [string]$SourceLanguage
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Explanation)) {
+        if ($SourceLanguage -eq 'en' -and -not [string]::IsNullOrWhiteSpace($TranslationEn)) {
+            [void]$lines.Add('可理解英文')
+            foreach ($englishLine in @($TranslationEn.Trim() -split '\r?\n')) {
+                if (-not [string]::IsNullOrWhiteSpace($englishLine)) {
+                    [void]$lines.Add(('  {0}' -f $englishLine.Trim()))
+                }
+            }
+            [void]$lines.Add('')
+            [void]$lines.Add(('─' * 24))
+            [void]$lines.Add('')
+        }
+        $naturalParagraph = (($Explanation.Trim() -replace '\s*\r?\n\s*', ' ') -replace '[ \t]+', ' ').Trim()
+        [void]$lines.Add($naturalParagraph)
+        return ($lines -join [Environment]::NewLine).Trim()
+    }
+    if ($SourceLanguage -ne 'en') {
+        $TranslationEn = ''
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TranslationEn)) {
+        [void]$lines.Add('可理解英文')
+        foreach ($englishLine in @($TranslationEn.Trim() -split '\r?\n')) {
+            [void]$lines.Add(('  {0}' -f $englishLine.TrimEnd()))
+        }
+        [void]$lines.Add('')
+        [void]$lines.Add(('─' * 24))
+        [void]$lines.Add('')
+    }
+    $grammarIndex = 0
+    foreach ($entry in @($Grammar)) {
+        if ($grammarIndex -ge 60 -or $null -eq $entry) {
+            break
+        }
+
+        if ($entry -is [string] -or $entry -is [ValueType]) {
+            $scalarAnalysis = Limit-DisplayText -Value $entry -MaximumLength 4000
+            if ([string]::IsNullOrWhiteSpace($scalarAnalysis)) {
+                continue
+            }
+            [void]$lines.Add(('{0}. {1}' -f ($grammarIndex + 1), $scalarAnalysis.Trim()))
+            $grammarIndex++
+            continue
+        }
+
+        $layer = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'layer') -MaximumLength 300
+        $analysis = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $entry -Name 'analysis') -MaximumLength 4000
+        if ([string]::IsNullOrWhiteSpace($layer) -and [string]::IsNullOrWhiteSpace($analysis)) {
+            continue
+        }
+
+        $heading = if ([string]::IsNullOrWhiteSpace($layer)) { '结构层级' } else { $layer.Trim() }
+        [void]$lines.Add(('{0}. {1}' -f ($grammarIndex + 1), $heading))
+        if (-not [string]::IsNullOrWhiteSpace($analysis)) {
+            foreach ($analysisLine in @($analysis.Trim() -split '\r?\n')) {
+                [void]$lines.Add(('   {0}' -f $analysisLine.TrimEnd()))
+            }
+        }
+        [void]$lines.Add('')
+        $grammarIndex++
+    }
+
+    while ($lines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$lines.Count - 1])) {
+        $lines.RemoveAt($lines.Count - 1)
+    }
+
+    $collocationCount = 0
+    $collocationLines = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in @($Collocations)) {
+        if ($collocationCount -ge 60 -or $null -eq $entry) {
+            break
+        }
+
+        if ($entry -is [string] -or $entry -is [ValueType]) {
+            $text = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 500
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            [void]$collocationLines.Add(('• {0}' -f $text))
+            $collocationCount++
+            continue
+        }
+
+        $textValue = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $entry -Name 'text') -MaximumLength 500
+        $meaning = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $entry -Name 'meaningZh') -MaximumLength 2000
+        if ([string]::IsNullOrWhiteSpace($textValue) -and [string]::IsNullOrWhiteSpace($meaning)) {
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace($textValue)) {
+            [void]$collocationLines.Add(('• {0}' -f $meaning.Trim()))
+        } elseif ([string]::IsNullOrWhiteSpace($meaning)) {
+            [void]$collocationLines.Add(('• {0}' -f $textValue))
+        } else {
+            [void]$collocationLines.Add(('• {0} — {1}' -f $textValue, $meaning.Trim()))
+        }
+        $collocationCount++
+    }
+    if ($collocationLines.Count -gt 0) {
+        if ($lines.Count -gt 0) {
+            [void]$lines.Add(('─' * 24))
+            [void]$lines.Add('')
+        }
+        [void]$lines.Add('语义块与用法')
+        foreach ($line in $collocationLines) { [void]$lines.Add($line) }
+    }
+
+    $pitfallLines = New-Object System.Collections.Generic.List[string]
+    $pitfallCount = 0
+    foreach ($pitfall in @($Pitfalls)) {
+        if ($pitfallCount -ge 40) { break }
+        $pitfallText = Limit-DisplayText -Value $pitfall -MaximumLength 2000
+        if ([string]::IsNullOrWhiteSpace($pitfallText)) { continue }
+        [void]$pitfallLines.Add(('• {0}' -f $pitfallText.Trim()))
+        $pitfallCount++
+    }
+    if ($pitfallLines.Count -gt 0) {
+        if ($lines.Count -gt 0) {
+            [void]$lines.Add(('─' * 24))
+            [void]$lines.Add('')
+        }
+        [void]$lines.Add('理解提醒')
+        foreach ($line in $pitfallLines) { [void]$lines.Add($line) }
+    }
+
+    return (($lines -join [Environment]::NewLine).Trim())
+}
+
+function ConvertTo-ResultReportText {
+    param(
+        [string]$RecognizedText,
+        [string]$TranslationZh,
+        [string]$TranslationEn,
+        [string]$WordsText,
+        [string]$GrammarText,
+        [string]$Explanation,
+        [string]$SourceLanguage
+    )
+
+    $sections = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($RecognizedText)) {
+        [void]$sections.Add('原文' + [Environment]::NewLine + $RecognizedText.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TranslationZh)) {
+        [void]$sections.Add('中文翻译' + [Environment]::NewLine + $TranslationZh.Trim())
+    }
+    if ($SourceLanguage -eq 'en' -and -not [string]::IsNullOrWhiteSpace($TranslationEn)) {
+        [void]$sections.Add('可理解英文' + [Environment]::NewLine + $TranslationEn.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Explanation)) {
+        [void]$sections.Add('意思拆解' + [Environment]::NewLine + $Explanation.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($WordsText)) {
+        [void]$sections.Add('单词释义' + [Environment]::NewLine + $WordsText.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($GrammarText)) {
+        [void]$sections.Add('意思拆解' + [Environment]::NewLine + $GrammarText.Trim())
+    }
+    return ($sections -join ([Environment]::NewLine + [Environment]::NewLine)).Trim()
+}
+
+function Get-ResultViewContent {
+    param($Result)
+
+    $structured = Get-ObjectProperty -InputObject $Result -Name 'structured'
+    $sourceTypeRaw = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $structured -Name 'sourceType') -MaximumLength 40
+    $sourceType = 'mixed'
+    if ($sourceTypeRaw -in @('word', 'sentence', 'paragraph', 'mixed')) {
+        $sourceType = $sourceTypeRaw
+    }
+
+    $sourceLanguage = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $structured -Name 'sourceLanguage') -MaximumLength 40
+    if ([string]::IsNullOrWhiteSpace($sourceLanguage)) { $sourceLanguage = 'unknown' }
+    $recognizedText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'recognizedText')
+    $translationZh = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'translationZh')
+    $translationEn = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'translationEn')
+    if ($sourceLanguage -ne 'en') { $translationEn = '' }
+    $explanation = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'explanation')
+    $words = @(Get-ResultArrayProperty -InputObject $structured -Name 'words')
+    $grammar = @(Get-ResultArrayProperty -InputObject $structured -Name 'grammar')
+    $collocations = @(Get-ResultArrayProperty -InputObject $structured -Name 'collocations')
+    $pitfalls = @(Get-ResultArrayProperty -InputObject $structured -Name 'pitfalls')
+    $structuredMarkdown = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'markdown')
+    $rootMarkdown = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'markdown')
+    $rootText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'text')
+    $fallbackText = Get-FirstDisplayText -Values @($structuredMarkdown, $rootMarkdown, $rootText)
+    $wordLookupData = Get-WordLookupData -Entries $words
+
+    $wordsText = ConvertTo-WordCardText -Entries @($wordLookupData.Entries)
+    $grammarText = ConvertTo-GrammarCardText -Grammar $grammar -Collocations $collocations `
+        -Pitfalls $pitfalls -TranslationEn $translationEn -Explanation $explanation `
+        -SourceLanguage $sourceLanguage
+    $hasStructuredContent = (
+        -not [string]::IsNullOrWhiteSpace($recognizedText) -or
+        -not [string]::IsNullOrWhiteSpace($translationZh) -or
+        -not [string]::IsNullOrWhiteSpace($translationEn) -or
+        -not [string]::IsNullOrWhiteSpace($explanation) -or
+        -not [string]::IsNullOrWhiteSpace($wordsText) -or
+        -not [string]::IsNullOrWhiteSpace($grammarText)
+    )
+
+    $mainText = ''
+    $originalText = ''
+    $mainCaption = '中文翻译'
+    $mode = 'fallback'
+    if ($hasStructuredContent) {
+        $mode = 'structured'
+        if ($sourceType -eq 'word') {
+            $mainCaption = '语境释义'
+        }
+        $mainText = Get-FirstDisplayText -Values @($translationZh, $translationEn, $structuredMarkdown, $rootMarkdown, $rootText)
+        if ([string]::IsNullOrWhiteSpace($mainText)) {
+            $mainText = '模型返回了结构化解析，但没有单独的译文。'
+        }
+        $originalText = $recognizedText
+    } elseif (-not [string]::IsNullOrWhiteSpace($fallbackText)) {
+        $mainCaption = '翻译与分析'
+        $mainText = $fallbackText
+    } else {
+        $mode = 'empty'
+        $mainCaption = '未识别到文字'
+        $mainText = '没有从选区中识别到可翻译的文字。请重新框选更清晰、完整的单词或句子。'
+        $sourceTypeLabel = '无结果'
+    }
+
+    $reportText = Get-FirstDisplayText -Values @($structuredMarkdown, $rootMarkdown, $rootText)
+    if ([string]::IsNullOrWhiteSpace($reportText) -and $mode -ne 'empty') {
+        $reportText = ConvertTo-ResultReportText -RecognizedText $recognizedText `
+            -TranslationZh $translationZh -TranslationEn $translationEn `
+            -WordsText $wordsText -GrammarText $grammarText -Explanation $explanation `
+            -SourceLanguage $sourceLanguage
+    }
+    if ([string]::IsNullOrWhiteSpace($reportText) -and $mode -ne 'empty') {
+        $reportText = $mainText
+    }
+
+    $sourceTypeLabel = if ($mode -eq 'empty') {
+        '无结果'
+    } else {
+        switch ($sourceType) {
+            'word' { '单词' }
+            'sentence' { '句子' }
+            'paragraph' { '段落' }
+            default { '混合内容' }
+        }
+    }
+
+    return [pscustomobject]@{
+        SourceType        = $sourceType
+        SourceTypeLabel   = $sourceTypeLabel
+        MainCaption       = $mainCaption
+        MainText          = $mainText.Trim()
+        OriginalText      = $originalText.Trim()
+        WordsText         = $wordsText
+        WordEntries       = @($wordLookupData.Entries)
+        WordLookup        = $wordLookupData.Lookup
+        GrammarText       = $grammarText
+        WordEntryCount    = $wordLookupData.Count
+        GrammarEntryCount = if (-not [string]::IsNullOrWhiteSpace($explanation)) {
+            1
+        } else {
+            [Math]::Min(60, $grammar.Count)
+        }
+        Mode              = $mode
+        ReportText        = $reportText.Trim()
+    }
+}
+
+function Get-RectangleIntersectionArea {
+    param(
+        [System.Drawing.Rectangle]$LeftRectangle,
+        [System.Drawing.Rectangle]$RightRectangle
+    )
+
+    $left = [Math]::Max($LeftRectangle.Left, $RightRectangle.Left)
+    $top = [Math]::Max($LeftRectangle.Top, $RightRectangle.Top)
+    $right = [Math]::Min($LeftRectangle.Right, $RightRectangle.Right)
+    $bottom = [Math]::Min($LeftRectangle.Bottom, $RightRectangle.Bottom)
+    if ($right -le $left -or $bottom -le $top) {
+        return [Int64]0
+    }
+    return [Int64](($right - $left) * ($bottom - $top))
+}
+
+function Get-ResultCardLayout {
+    param(
+        [System.Drawing.Rectangle]$VirtualBounds,
+        [System.Drawing.Rectangle]$SelectionBounds
+    )
+
+    $padding = 12
+    $availableWidth = [Math]::Max(320, $VirtualBounds.Width - (2 * $padding))
+    $availableHeight = [Math]::Max(360, $VirtualBounds.Height - (2 * $padding))
+    if (-not $SelectionBounds.IsEmpty) {
+        $selection = $SelectionBounds
+    } else {
+        $selectionPoint = [System.Windows.Forms.Cursor]::Position
+        $selection = [System.Drawing.Rectangle]::new($selectionPoint.X, $selectionPoint.Y, 1, 1)
+    }
+
+    # A single, stable result window is easier to drag, close, and read than a
+    # translation card plus two independent side windows.
+    $groupWidth = [Math]::Min(980, $availableWidth)
+    $groupHeight = [Math]::Min(760, $availableHeight)
+
+    $candidates = @(
+        [pscustomobject]@{ X = $selection.Right + $padding; Y = $selection.Top; Priority = 0 },
+        [pscustomobject]@{ X = $selection.Left - $padding - $groupWidth; Y = $selection.Top; Priority = 1 },
+        [pscustomobject]@{ X = $selection.Left; Y = $selection.Bottom + $padding; Priority = 2 },
+        [pscustomobject]@{ X = $selection.Left; Y = $selection.Top - $padding - $groupHeight; Priority = 3 }
+    )
+
+    $best = $null
+    $bestScore = [double]::PositiveInfinity
+    foreach ($candidate in $candidates) {
+        $maximumX = $VirtualBounds.Right - $padding - $groupWidth
+        $maximumY = $VirtualBounds.Bottom - $padding - $groupHeight
+        $clampedX = [Math]::Min([Math]::Max($candidate.X, $VirtualBounds.Left + $padding), $maximumX)
+        $clampedY = [Math]::Min([Math]::Max($candidate.Y, $VirtualBounds.Top + $padding), $maximumY)
+        $group = [System.Drawing.Rectangle]::new($clampedX, $clampedY, $groupWidth, $groupHeight)
+        $overlap = Get-RectangleIntersectionArea -LeftRectangle $group -RightRectangle $selection
+        $displacement = [Math]::Abs($candidate.X - $clampedX) + [Math]::Abs($candidate.Y - $clampedY)
+        $score = ([double]$overlap * 1000000.0) + ($displacement * 1000.0) + [double]$candidate.Priority
+        if ($score -lt $bestScore) {
+            $bestScore = $score
+            $best = $group
+        }
+    }
+
+    return [pscustomobject]@{
+        Mode    = 'single'
+        Group   = $best
+        Main    = $best
+        Words   = [System.Drawing.Rectangle]::Empty
+        Grammar = [System.Drawing.Rectangle]::Empty
+    }
+}
+
+function Set-FormInsideBounds {
+    param(
+        [System.Windows.Forms.Form]$Form,
+        [System.Drawing.Rectangle]$VirtualBounds
+    )
+
+    $margin = 4
+    $maximumX = $VirtualBounds.Right - $Form.Width - $margin
+    $maximumY = $VirtualBounds.Bottom - $Form.Height - $margin
+    $newX = [Math]::Min([Math]::Max($Form.Left, $VirtualBounds.Left + $margin), $maximumX)
+    $newY = [Math]::Min([Math]::Max($Form.Top, $VirtualBounds.Top + $margin), $maximumY)
+    $Form.Location = [System.Drawing.Point]::new($newX, $newY)
+}
+
+function New-ResultPaneText {
+    param(
+        [string]$Name,
+        [string]$AccessibleName,
+        [double]$FontSize = 10.5
+    )
+
+    $palette = Get-CardPalette
+    $box = [System.Windows.Forms.RichTextBox]::new()
+    $box.Name = $Name
+    $box.AccessibleName = $AccessibleName
+    $box.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $box.ReadOnly = $true
+    $box.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $box.BackColor = $palette.Surface
+    $box.ForeColor = $palette.Text
+    $box.Font = [System.Drawing.Font]::new('Segoe UI', $FontSize)
+    $box.WordWrap = $true
+    $box.DetectUrls = $false
+    $box.ScrollBars = [System.Windows.Forms.RichTextBoxScrollBars]::None
+    $box.HideSelection = $false
+    $box.Margin = [System.Windows.Forms.Padding]::new(0)
+    $box.Add_MouseWheel({
+        param($sender, $eventArgs)
+        if ($sender.TextLength -eq 0 -or $eventArgs.Delta -eq 0) { return }
+        $lineCount = [Math]::Max(1, [int][Math]::Ceiling([Math]::Abs($eventArgs.Delta) / 40.0))
+        $scrollCommand = if ($eventArgs.Delta -gt 0) { 0 } else { 1 }
+        for ($line = 0; $line -lt $lineCount; $line++) {
+            [void][DshCapture.NativeMethods]::SendMessage(
+                $sender.Handle,
+                0x0115,
+                [IntPtr]$scrollCommand,
+                [IntPtr]::Zero
+            )
+        }
+        if ($eventArgs -is [System.Windows.Forms.HandledMouseEventArgs]) {
+            $eventArgs.Handled = $true
+        }
+    })
+    return $box
+}
+
+function Set-ResultPane {
+    param(
+        [hashtable]$ResultState,
+        [ValidateSet('translation', 'words', 'meaning')]
+        [string]$Kind
+    )
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.PanePanels) { return }
+    $palette = Get-CardPalette
+    foreach ($name in @('translation', 'words', 'meaning')) {
+        $panel = $ResultState.PanePanels[$name]
+        $button = $ResultState.PaneButtons[$name]
+        if ($null -ne $panel) {
+            $panel.Visible = ($name -eq $Kind)
+        }
+        if ($null -ne $button) {
+            $button.BackColor = $palette.Surface
+            $button.FillColor = if ($name -eq $Kind) { $palette.PrimarySoft } else { $palette.SurfaceMuted }
+            $button.HoverFillColor = if ($name -eq $Kind) { $palette.PrimarySoft } else { $palette.Hover }
+            $button.PressedFillColor = $palette.Pressed
+            $button.CaptionColor = if ($name -eq $Kind) { $palette.Primary } else { $palette.TextMuted }
+            $button.ForeColor = $button.CaptionColor
+            $button.Invalidate()
+        }
+    }
+    $ResultState.ActivePane = $Kind
+}
+
+function New-CollapsibleResultSection {
+    param(
+        [string]$Kind,
+        [string]$Title,
+        [System.Windows.Forms.RichTextBox]$Body,
+        [double]$WidthWeight = 1.0
+    )
+
+    $palette = Get-CardPalette
+    $headerHeight = 34
+    $panel = [System.Windows.Forms.Panel]::new()
+    $panel.Name = 'ResultSection{0}' -f $Kind
+    $panel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $panel.Margin = [System.Windows.Forms.Padding]::new(0)
+    $panel.BackColor = $palette.Surface
+
+    $header = [System.Windows.Forms.Button]::new()
+    $header.Name = 'ResultSectionHeader{0}' -f $Kind
+    $header.Tag = $Kind
+    $header.Text = '{0}  −' -f $Title
+    $header.AccessibleName = '折叠{0}' -f $Title
+    $header.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $header.Padding = [System.Windows.Forms.Padding]::new(9, 0, 9, 0)
+    $header.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $header.FlatAppearance.BorderSize = 0
+    $header.FlatAppearance.MouseOverBackColor = $palette.Hover
+    $header.BackColor = $palette.SurfaceMuted
+    $header.ForeColor = $palette.Text
+    $header.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9.5, [System.Drawing.FontStyle]::Regular)
+    $header.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $header.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $header.Margin = [System.Windows.Forms.Padding]::new(0)
+
+    $sectionLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+    $sectionLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $sectionLayout.ColumnCount = 1
+    $sectionLayout.RowCount = 2
+    $sectionLayout.Margin = [System.Windows.Forms.Padding]::new(0)
+    $sectionLayout.Padding = [System.Windows.Forms.Padding]::new(0)
+    [void]$sectionLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    [void]$sectionLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, $headerHeight))
+    [void]$sectionLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    $sectionLayout.Controls.Add($header, 0, 0)
+    $body.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $body.Margin = [System.Windows.Forms.Padding]::new(10, 8, 10, 8)
+    $sectionLayout.Controls.Add($body, 0, 1)
+    $panel.Controls.Add($sectionLayout)
+
+    return @{
+        Kind          = $Kind
+        Title         = $Title
+        Panel         = $panel
+        Header        = $header
+        Body          = $body
+        Layout        = $sectionLayout
+        HeaderHeight  = $headerHeight
+        WidthWeight   = [Math]::Max(0.01, $WidthWeight)
+        ColumnStyle   = $null
+        CollapsedWidth = 42
+        Expanded      = $true
+    }
+}
+
+function Update-ResultColumnWidths {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Sections -or
+        $null -eq $ResultState.SectionsLayout) { return }
+
+    $layout = $ResultState.SectionsLayout
+    $totalWidth = [int]$layout.ClientSize.Width
+    if ($totalWidth -le 0) { return }
+
+    $splitterWidth = [int]$ResultState.ColumnSplitterWidth
+    $availableWidth = [Math]::Max(0, $totalWidth - $splitterWidth)
+    $expandedSections = New-Object System.Collections.Generic.List[hashtable]
+    $assignedWidths = @{}
+    $fixedWidth = 0
+
+    foreach ($kind in @('translation', 'words', 'meaning')) {
+        $section = $ResultState.Sections[$kind]
+        if ($null -eq $section) { continue }
+        if ($section.Expanded) {
+            [void]$expandedSections.Add($section)
+        } else {
+            $collapsedWidth = [int]$section.CollapsedWidth
+            $assignedWidths[$kind] = $collapsedWidth
+            $fixedWidth += $collapsedWidth
+        }
+    }
+
+    $allocatableWidth = [Math]::Max(0, $availableWidth - $fixedWidth)
+    $minimumWidth = [int]$ResultState.MinimumColumnWidth
+    if ($expandedSections.Count -gt 0) {
+        if ($allocatableWidth -lt ($expandedSections.Count * $minimumWidth)) {
+            $baseWidth = [int][Math]::Floor($allocatableWidth / [double]$expandedSections.Count)
+            $remainder = $allocatableWidth - ($baseWidth * $expandedSections.Count)
+            for ($index = 0; $index -lt $expandedSections.Count; $index++) {
+                $extra = if ($index -lt $remainder) { 1 } else { 0 }
+                $assignedWidths[$expandedSections[$index].Kind] = $baseWidth + $extra
+            }
+        } else {
+            $pendingSections = @($expandedSections.ToArray())
+            $remainingWidth = [double]$allocatableWidth
+            while ($pendingSections.Count -gt 0) {
+                $weightTotal = 0.0
+                foreach ($section in $pendingSections) {
+                    $weightTotal += [Math]::Max(0.01, [double]$section.WidthWeight)
+                }
+                $belowMinimum = @()
+                $atOrAboveMinimum = @()
+                foreach ($section in $pendingSections) {
+                    $weight = [Math]::Max(0.01, [double]$section.WidthWeight)
+                    $idealWidth = ($remainingWidth * $weight) / $weightTotal
+                    if ($idealWidth -lt $minimumWidth) {
+                        $belowMinimum += $section
+                    } else {
+                        $atOrAboveMinimum += $section
+                    }
+                }
+                if ($belowMinimum.Count -eq 0) {
+                    $usedWidth = 0.0
+                    for ($index = 0; $index -lt $pendingSections.Count; $index++) {
+                        $section = $pendingSections[$index]
+                        $weight = [Math]::Max(0.01, [double]$section.WidthWeight)
+                        if ($index -eq ($pendingSections.Count - 1)) {
+                            $sectionWidth = [int][Math]::Round($remainingWidth - $usedWidth)
+                        } else {
+                            $sectionWidth = [int][Math]::Floor(($remainingWidth * $weight) / $weightTotal)
+                            $usedWidth += $sectionWidth
+                        }
+                        $assignedWidths[$section.Kind] = $sectionWidth
+                    }
+                    break
+                }
+                foreach ($section in $belowMinimum) {
+                    $assignedWidths[$section.Kind] = $minimumWidth
+                }
+                $remainingWidth -= ($belowMinimum.Count * $minimumWidth)
+                $pendingSections = @($atOrAboveMinimum)
+            }
+        }
+    }
+
+    foreach ($kind in @('translation', 'words', 'meaning')) {
+        $section = $ResultState.Sections[$kind]
+        if ($null -eq $section -or $null -eq $section.ColumnStyle) { continue }
+        $sectionWidth = if ($assignedWidths.ContainsKey($kind)) {
+            [int]$assignedWidths[$kind]
+        } else {
+            0
+        }
+        $section.ColumnStyle.SizeType = [System.Windows.Forms.SizeType]::Absolute
+        $section.ColumnStyle.Width = [float]$sectionWidth
+    }
+    $layout.PerformLayout()
+}
+
+function Set-ResultSectionExpanded {
+    param(
+        [hashtable]$ResultState,
+        [ValidateSet('translation', 'words', 'meaning')]
+        [string]$Kind,
+        [bool]$Expanded
+    )
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Sections) { return }
+    $section = $ResultState.Sections[$Kind]
+    if ($null -eq $section) { return }
+    $section.Expanded = $Expanded
+    $section.Body.Visible = $Expanded
+    $section.Header.TextAlign = if ($Expanded) {
+        [System.Drawing.ContentAlignment]::MiddleLeft
+    } else {
+        [System.Drawing.ContentAlignment]::MiddleCenter
+    }
+    $section.Header.Padding = if ($Expanded) {
+        [System.Windows.Forms.Padding]::new(9, 0, 9, 0)
+    } else {
+        [System.Windows.Forms.Padding]::new(0)
+    }
+    $section.Header.Text = if ($Expanded) {
+        '{0}  −' -f $section.Title
+    } else {
+        '▶'
+    }
+    $section.Header.AccessibleName = if ($Expanded) {
+        '折叠{0}' -f $section.Title
+    } else {
+        '展开{0}' -f $section.Title
+    }
+    Update-ResultColumnWidths -ResultState $ResultState
+}
+
+function Add-CardDragBehavior {
+    param(
+        [System.Windows.Forms.Form]$Form,
+        [System.Windows.Forms.Control[]]$DragControls,
+        [System.Drawing.Rectangle]$VirtualBounds,
+        [hashtable]$ResultState
+    )
+
+    $drag = @{
+        Active       = $false
+        StartCursor  = [System.Drawing.Point]::Empty
+        StartLocation = [System.Drawing.Point]::Empty
+    }
+
+    foreach ($control in @($DragControls)) {
+        if ($null -eq $control) { continue }
+        $control.add_MouseDown({
+            param($sender, $eventArgs)
+            if ($eventArgs.Button -ne [System.Windows.Forms.MouseButtons]::Left) {
+                return
+            }
+            $drag.Active = $true
+            $drag.StartCursor = [System.Windows.Forms.Cursor]::Position
+            $drag.StartLocation = $Form.Location
+            $sender.Capture = $true
+        }.GetNewClosure())
+
+        $control.add_MouseMove({
+            param($sender, $eventArgs)
+            if (-not $drag.Active) {
+                return
+            }
+            $cursor = [System.Windows.Forms.Cursor]::Position
+            $newX = $drag.StartLocation.X + ($cursor.X - $drag.StartCursor.X)
+            $newY = $drag.StartLocation.Y + ($cursor.Y - $drag.StartCursor.Y)
+            $maximumX = $VirtualBounds.Right - $Form.Width - 4
+            $maximumY = $VirtualBounds.Bottom - $Form.Height - 4
+            $newX = [Math]::Min([Math]::Max($newX, $VirtualBounds.Left + 4), $maximumX)
+            $newY = [Math]::Min([Math]::Max($newY, $VirtualBounds.Top + 4), $maximumY)
+            $Form.Location = [System.Drawing.Point]::new($newX, $newY)
+            if ($null -ne $ResultState) {
+                $ResultState.UserMoved = $true
+            }
+        }.GetNewClosure())
+
+        $control.add_MouseUp({
+            param($sender, $eventArgs)
+            if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+                $drag.Active = $false
+                $sender.Capture = $false
+            }
+        }.GetNewClosure())
+    }
+}
+
+function ConvertTo-WordLookupKey {
+    param([string]$Text)
+
+    $key = ConvertTo-SafeSingleLineText -Value $Text -MaximumLength 400
+    if ([string]::IsNullOrWhiteSpace($key)) { return '' }
+    $key = $key.ToLowerInvariant().Replace([char]0x2019, [char]0x27)
+    $key = [regex]::Replace($key, "[^\p{L}\p{N}'\-]+", ' ')
+    return ($key.Trim() -replace '\s+', ' ')
+}
+
+function Get-WordLookupData {
+    param([object[]]$Entries)
+
+    $items = New-Object System.Collections.Generic.List[object]
+    $lookup = @{}
+    $seen = @{}
+    foreach ($entry in @($Entries)) {
+        if ($items.Count -ge 60 -or $null -eq $entry) { break }
+        if ($entry -is [string] -or $entry -is [ValueType]) {
+            $word = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 300
+            $phonetic = ''
+            $partOfSpeech = ''
+            $meanings = @()
+            $modelMeanings = @()
+            $definitionEn = ''
+            $dictionarySource = ''
+            $dictionaryAttribution = ''
+            $dictionaryHeadword = ''
+        } else {
+            $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'word') -MaximumLength 300
+            $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'phonetic') -MaximumLength 300
+            $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'partOfSpeech') -MaximumLength 200
+            $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty $entry 'definitionEn') -MaximumLength 2000
+            $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionarySource') -MaximumLength 2000
+            $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryAttribution') -MaximumLength 2000
+            $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryHeadword') -MaximumLength 300
+            $meanings = @()
+            foreach ($meaning in @(Get-ResultArrayProperty $entry 'meaningsZh')) {
+                $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
+                if (-not [string]::IsNullOrWhiteSpace($meaningText)) { $meanings += $meaningText.Trim() }
+                if ($meanings.Count -ge 20) { break }
+            }
+            $modelMeanings = @()
+            foreach ($meaning in @(Get-ResultArrayProperty $entry 'modelMeaningsZh')) {
+                $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 1000
+                if (-not [string]::IsNullOrWhiteSpace($meaningText)) { $modelMeanings += $meaningText.Trim() }
+                if ($modelMeanings.Count -ge 4) { break }
+            }
+        }
+        $key = ConvertTo-WordLookupKey -Text $word
+        if ([string]::IsNullOrWhiteSpace($key) -or $seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $item = [pscustomobject]@{
+            Word = $word; Phonetic = $phonetic; PartOfSpeech = $partOfSpeech
+            MeaningsZh = @($meanings); ModelMeaningsZh = @($modelMeanings)
+            DefinitionEn = $definitionEn; DictionarySource = $dictionarySource
+            DictionaryAttribution = $dictionaryAttribution
+            DictionaryHeadword = $dictionaryHeadword; LookupKey = $key
+        }
+        [void]$items.Add($item)
+        $lookup[$key] = $item
+    }
+    return [pscustomobject]@{ Entries = $items.ToArray(); Lookup = $lookup; Count = $items.Count }
+}
+
+function Get-WordSourceNames {
+    param([object[]]$Entries)
+
+    $names = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $source = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'DictionarySource'
+        ) -MaximumLength 200
+        if ([string]::IsNullOrWhiteSpace($source)) { continue }
+        $key = $source.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        [void]$names.Add($source)
+        if ($names.Count -ge 8) { break }
+    }
+    return $names.ToArray()
+}
+
+function Set-ResultWordSources {
+    param([hashtable]$ResultState, [object[]]$Entries = @())
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.WordSourceLayout -or
+        $null -eq $ResultState.WordSourceFlow) {
+        return
+    }
+    $sources = @(Get-WordSourceNames -Entries $Entries)
+    $ResultState.WordSources = $sources
+    $palette = Get-CardPalette
+    $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
+    foreach ($existingTag in @($ResultState.WordSourceFlow.Controls)) {
+        if ($null -ne $existingTag -and -not $existingTag.IsDisposed) {
+            $existingTag.Dispose()
+        }
+    }
+    $ResultState.WordSourceFlow.Controls.Clear()
+    if ($sources.Count -eq 0) {
+        $ResultState.WordSourceLayout.Visible = $false
+        $ResultState.WordSourceLayout.Height = 0
+        return
+    }
+
+    $ResultState.WordSourceLayout.Visible = $true
+    $ResultState.WordSourceLabel.Font = [System.Drawing.Font]::new(
+        'Segoe UI',
+        [single](8.5 * $scale),
+        [System.Drawing.FontStyle]::Regular
+    )
+    $tagHeight = 0
+    foreach ($source in $sources) {
+        $tag = [DshCapture.ResultPillTag]::new()
+        $tag.Text = $source
+        $tag.AccessibleName = '词典来源 {0}' -f $source
+        $tag.BackColor = $palette.Surface
+        $tag.FillColor = $palette.Primary
+        $tag.ForeColor = [System.Drawing.Color]::White
+        $tag.Font = [System.Drawing.Font]::new(
+            'Segoe UI Semibold',
+            [single](8.5 * $scale),
+            [System.Drawing.FontStyle]::Regular
+        )
+        $tag.FitToText()
+        $tagHeight = [Math]::Max($tagHeight, [int]$tag.Height)
+        $ResultState.WordSourceFlow.Controls.Add($tag)
+    }
+    $ResultState.WordSourceLayout.Height = [Math]::Max(
+        30,
+        $tagHeight + [int][Math]::Round(8 * $scale)
+    )
+}
+
+function Get-WordAtCharacterIndex {
+    param(
+        [System.Windows.Forms.RichTextBox]$TextBox,
+        [int]$CharacterIndex,
+        [object[]]$KnownWords = @()
+    )
+    if ($null -eq $TextBox -or $TextBox.TextLength -eq 0 -or $CharacterIndex -lt 0) { return '' }
+    $text = $TextBox.Text
+    $index = [Math]::Min($CharacterIndex, $text.Length - 1)
+    $candidateWords = @(
+        @($KnownWords) |
+            Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Word) } |
+            Sort-Object @{ Expression = { ([string]$_.Word).Length }; Descending = $true }
+    )
+    foreach ($candidate in $candidateWords) {
+        $knownWord = [string]$candidate.Word
+        $searchStart = 0
+        while ($searchStart -lt $text.Length) {
+            $matchIndex = $text.IndexOf($knownWord, $searchStart, [StringComparison]::OrdinalIgnoreCase)
+            if ($matchIndex -lt 0) { break }
+            if ($index -ge $matchIndex -and $index -lt ($matchIndex + $knownWord.Length)) {
+                return $knownWord
+            }
+            $searchStart = $matchIndex + 1
+        }
+    }
+    $wordPattern = "[^\p{L}\p{N}'\-]"
+    if ($text[$index] -match $wordPattern) {
+        if ($index -gt 0 -and $text[$index - 1] -notmatch $wordPattern) { $index-- } else { return '' }
+    }
+    $start = $index
+    while ($start -gt 0 -and $text[$start - 1] -notmatch $wordPattern) { $start-- }
+    $end = $index + 1
+    while ($end -lt $text.Length -and $text[$end] -notmatch $wordPattern) { $end++ }
+    return $text.Substring($start, $end - $start).Trim()
+}
+
+function Resolve-WordLookupEntry {
+    param([hashtable]$Lookup, [string]$Query)
+    $key = ConvertTo-WordLookupKey -Text $Query
+    if ([string]::IsNullOrWhiteSpace($key) -or $null -eq $Lookup) { return $null }
+    if ($Lookup.ContainsKey($key)) { return $Lookup[$key] }
+    if ($key.Split(' ').Count -gt 1) { return $null }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($key.EndsWith('ies') -and $key.Length -gt 4) { [void]$candidates.Add($key.Substring(0, $key.Length - 3) + 'y') }
+    if ($key.EndsWith('ing') -and $key.Length -gt 5) {
+        [void]$candidates.Add($key.Substring(0, $key.Length - 3))
+        [void]$candidates.Add($key.Substring(0, $key.Length - 3) + 'e')
+    }
+    if ($key.EndsWith('ed') -and $key.Length -gt 4) { [void]$candidates.Add($key.Substring(0, $key.Length - 2)) }
+    if ($key.EndsWith('es') -and $key.Length -gt 4) { [void]$candidates.Add($key.Substring(0, $key.Length - 2)) }
+    if ($key.EndsWith('s') -and $key.Length -gt 3) { [void]$candidates.Add($key.Substring(0, $key.Length - 1)) }
+    foreach ($candidate in $candidates) { if ($Lookup.ContainsKey($candidate)) { return $Lookup[$candidate] } }
+    return $null
+}
+
+function Update-ResultSideCardContent {
+    param(
+        [System.Windows.Forms.Form]$Form,
+        [ValidateSet('words','grammar')][string]$Kind,
+        [string]$BodyText,
+        [string]$SummaryText,
+        [hashtable]$ResultState
+    )
+    if ($null -eq $Form -or $Form.IsDisposed) { return $false }
+    $cardState = $Form.Tag
+    $cardState.SummaryText = $SummaryText
+    $cardState.Title.Text = $SummaryText
+    $cardState.Body.Rtf = ConvertTo-SideCardRtf -Kind $Kind -BodyText $BodyText
+    $cardState.Body.SelectionStart = 0
+    $cardState.Body.SelectionLength = 0
+    $cardState.Body.ScrollToCaret()
+    if (-not $cardState.Expanded) {
+        $cardState.Expanded = $true
+        $cardState.BodyHost.Visible = $true
+        $cardState.Toggle.Text = '−'
+        $Form.Height = $cardState.ExpandedHeight
+        Set-FormInsideBounds -Form $Form -VirtualBounds $ResultState.VirtualBounds
+    }
+    return $true
+}
+
+function Update-WordLookupCard {
+    param(
+        [hashtable]$ResultState,
+        [string]$Query,
+        [ValidateSet('hover','selection')][string]$Mode
+    )
+    $queryText = ConvertTo-SafeSingleLineText -Value $Query -MaximumLength 300
+    if ([string]::IsNullOrWhiteSpace($queryText)) { return $null }
+    $entry = Resolve-WordLookupEntry -Lookup $ResultState.WordLookup -Query $queryText
+    if ($null -ne $entry) {
+        $bodyText = ConvertTo-WordCardText -Entries @($entry) -OmitSourceLabels
+        $summaryText = '单词释义 · {0}' -f $entry.Word
+        $matched = $true
+        Set-ResultWordSources -ResultState $ResultState -Entries @($entry)
+    } else {
+        $bodyText = @('◆ 未找到匹配词条', '', ('未在结构化词表中找到“{0}”。' -f $queryText), '', '可继续悬停或将鼠标拖过原文中的其他单词和短语。') -join [Environment]::NewLine
+        $summaryText = '单词释义 · 未找到'
+        $matched = $false
+        Set-ResultWordSources -ResultState $ResultState -Entries @()
+    }
+    $wordBody = $ResultState.WordBody
+    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
+    $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
+    $ResultState.WordRichText = $bodyText
+    $wordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $bodyText -Scale $scale
+    $wordBody.SelectionStart = 0
+    $wordBody.SelectionLength = 0
+    $wordBody.ScrollToCaret()
+    Set-ResultPane -ResultState $ResultState -Kind 'words'
+    $renderedText = [string]$wordBody.Text
+    Write-Log -Message (
+        'Result word lookup for {0}: mode={1}; matched={2}; summary={3}; renderedChars={4}; renderedHasMiss={5}; section=words.' -f
+        $ResultState.Id, $Mode, $matched, $summaryText, $renderedText.Length,
+        $renderedText.Contains('未找到匹配词条')
+    )
+    return $wordBody
+}
+
+function Close-ResultSideCards {
+    param($ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.SideForms) {
+        return
+    }
+    foreach ($sideForm in @($ResultState.SideForms)) {
+        if ($null -eq $sideForm) { continue }
+        try {
+            if (-not $sideForm.IsDisposed) {
+                $sideForm.Hide()
+                $sideForm.Dispose()
+            }
+        } catch {
+            Write-Log -Level WARN -Message "Failed to close side card for $($ResultState.Id)." -Exception $_.Exception
+        }
+    }
+    $ResultState.SideForms.Clear()
+}
+
+function Show-ResultSideCard {
+    param(
+        [string]$Id,
+        [ValidateSet('words', 'grammar')]
+        [string]$Kind,
+        [string]$Title,
+        [string]$BodyText,
+        [int]$ItemCount,
+        [System.Drawing.Rectangle]$Bounds,
+        [System.Drawing.Rectangle]$VirtualBounds,
+        [hashtable]$ResultState
+    )
+
+    $palette = Get-CardPalette
+    $form = [DshCapture.ResultBubbleForm]::new()
+    $form.Text = 'DSH {0} - {1}' -f $Title, $Id
+    $form.AccessibleName = $Title
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.Bounds = $Bounds
+    $form.TopMost = $true
+    $form.CardBorderColor = $palette.Border
+    $form.ShowInTaskbar = $false
+    $form.KeyPreview = $true
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $form.BackColor = $palette.Surface
+    $form.MinimumSize = [System.Drawing.Size]::new(170, 44)
+    $form.MaximumSize = [System.Drawing.Size]::new([Math]::Max(170, $VirtualBounds.Width - 8), [Math]::Max(120, $VirtualBounds.Height - 8))
+
+    $headerHeight = 44
+    $header = [System.Windows.Forms.Panel]::new()
+    $header.Dock = [System.Windows.Forms.DockStyle]::Top
+    $header.Height = $headerHeight
+    $header.BackColor = $palette.Header
+    $form.Controls.Add($header)
+
+    $accent = [System.Windows.Forms.Panel]::new()
+    $accent.Bounds = [System.Drawing.Rectangle]::new(11, 10, 3, 24)
+    $accent.BackColor = $palette.Primary
+    $accent.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left
+    $header.Controls.Add($accent)
+
+    $summaryText = if ($Kind -eq 'words') { '{0} · {1} 个词' -f $Title, [Math]::Max(0, $ItemCount) } else { '{0} · {1} 组' -f $Title, [Math]::Max(0, $ItemCount) }
+    $titleLabel = [System.Windows.Forms.Label]::new()
+    $titleLabel.Text = $summaryText
+    $titleLabel.AccessibleName = $Title
+    $titleLabel.ForeColor = $palette.Text
+    $titleLabel.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9.5, [System.Drawing.FontStyle]::Regular)
+    $titleLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $titleLabel.AutoSize = $false
+    $titleLabel.Bounds = [System.Drawing.Rectangle]::new(23, 0, [Math]::Max(44, $Bounds.Width - 104), $headerHeight)
+    $titleLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($titleLabel)
+
+    $toggleButton = New-CardIconButton -Text '−' -AccessibleName ('折叠或展开{0}' -f $Title) -SurfaceColor $palette.Header
+    $toggleButton.Bounds = [System.Drawing.Rectangle]::new($Bounds.Width - 78, 6, 32, 32)
+    $toggleButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($toggleButton)
+
+    $closeButton = New-CardIconButton -Text '×' -AccessibleName ('关闭{0}' -f $Title) -SurfaceColor $palette.Header
+    $closeButton.Bounds = [System.Drawing.Rectangle]::new($Bounds.Width - 42, 6, 32, 32)
+    $closeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($closeButton)
+
+    $divider = [System.Windows.Forms.Panel]::new()
+    $divider.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $divider.Height = 1
+    $divider.BackColor = $palette.Border
+    $header.Controls.Add($divider)
+    $divider.BringToFront()
+
+    $bodyHost = [System.Windows.Forms.Panel]::new()
+    $bodyHost.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $bodyHost.Padding = [System.Windows.Forms.Padding]::new(12, 9, 12, 9)
+    $bodyHost.BackColor = $palette.Surface
+    $form.Controls.Add($bodyHost)
+
+    $body = [System.Windows.Forms.RichTextBox]::new()
+    $body.Name = if ($Kind -eq 'words') { 'WordCardBody' } else { 'GrammarCardBody' }
+    $body.AccessibleName = if ($Kind -eq 'words') { '单词释义内容' } else { '意思拆解内容' }
+    $body.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $body.ReadOnly = $true
+    $body.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $body.BackColor = $palette.Surface
+    $body.ForeColor = $palette.Text
+    $body.Font = [System.Drawing.Font]::new('Segoe UI', 9.5)
+    $body.WordWrap = $true
+    $body.DetectUrls = $false
+    $body.ScrollBars = [System.Windows.Forms.RichTextBoxScrollBars]::Vertical
+    $body.HideSelection = $false
+    $body.Rtf = ConvertTo-SideCardRtf -Kind $Kind -BodyText $BodyText -Palette $palette
+    $body.SelectionStart = 0
+    $body.SelectionLength = 0
+    $body.ScrollToCaret()
+    $bodyHost.Controls.Add($body)
+
+    $cardState = @{
+        Expanded       = $true
+        ExpandedHeight = $Bounds.Height
+        HeaderHeight   = $headerHeight
+        BodyHost       = $bodyHost
+        Body           = $body
+        Toggle         = $toggleButton
+        Title          = $titleLabel
+        SummaryText    = $summaryText
+    }
+    $form.Tag = $cardState
+
+    $toggleButton.Add_Click({
+        $cardState.Expanded = -not $cardState.Expanded
+        $cardState.BodyHost.Visible = $cardState.Expanded
+        $cardState.Toggle.Text = if ($cardState.Expanded) { '−' } else { '+' }
+        $cardState.Title.Text = if ($cardState.Expanded) { $cardState.SummaryText } else { '{0} · 已折叠' -f $cardState.SummaryText }
+        $form.Height = if ($cardState.Expanded) { $cardState.ExpandedHeight } else { $cardState.HeaderHeight }
+        Set-FormInsideBounds -Form $form -VirtualBounds $VirtualBounds
+    }.GetNewClosure())
+
+    $closeButton.Add_Click({ $form.Close() }.GetNewClosure())
+    $form.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+            $eventArgs.SuppressKeyPress = $true
+            $form.Close()
+        }
+    }.GetNewClosure())
+
+    Add-CardDragBehavior -Form $form -DragControls @($header, $titleLabel, $accent) -VirtualBounds $VirtualBounds -ResultState $ResultState
+    if ($null -ne $ResultState.SideForms) { [void]$ResultState.SideForms.Add($form) }
+    $form.Show()
+    Set-ResultWindowTopMost -Form $form
+    Write-Log -Message ('Result {0} card opened for {1}; hwnd=0x{2:X}; visible={3}; layout={4}; items={5}.' -f
+        $Kind, $Id, $form.Handle.ToInt64(), $form.Visible, $ResultState.Layout.Mode, $ItemCount)
+    return $form
+}
+
+function ConvertTo-HotkeyBinding {
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        throw 'Hotkey is empty.'
+    }
+
+    $parts = @($Text.Trim() -split '\+')
+    if ($parts.Count -lt 2) {
+        throw 'Hotkey must include at least one modifier and a key.'
+    }
+
+    $modifiers = 0
+    for ($index = 0; $index -lt ($parts.Count - 1); $index++) {
+        $part = $parts[$index].Trim()
+        switch ($part.ToLowerInvariant()) {
+            'ctrl' { $modifiers = $modifiers -bor 0x0002 }
+            'control' { $modifiers = $modifiers -bor 0x0002 }
+            'alt' { $modifiers = $modifiers -bor 0x0001 }
+            'shift' { $modifiers = $modifiers -bor 0x0004 }
+            'win' { $modifiers = $modifiers -bor 0x0008 }
+            'windows' { $modifiers = $modifiers -bor 0x0008 }
+            'meta' { $modifiers = $modifiers -bor 0x0008 }
+            default { throw "Unknown hotkey modifier: $part" }
+        }
+    }
+
+    if ($modifiers -eq 0) {
+        throw 'A global hotkey requires Ctrl, Alt, Shift, or Win.'
+    }
+
+    $keyText = $parts[$parts.Count - 1].Trim()
+    $virtualKey = 0
+    $keyName = ''
+
+    if ($keyText -match '^[A-Za-z]$') {
+        $keyName = $keyText.ToUpperInvariant()
+        $virtualKey = [int][char]$keyName
+    } elseif ($keyText -match '^[0-9]$') {
+        $keyName = $keyText
+        $virtualKey = [int][char]$keyText
+    } elseif ($keyText -match '^(?i)F([1-9]|1[0-9]|2[0-4])$') {
+        $functionNumber = [int]$Matches[1]
+        $keyName = 'F{0}' -f $functionNumber
+        $virtualKey = 0x70 + ($functionNumber - 1)
+    } else {
+        $specialKeys = @{
+            'ESC'         = @('Escape', 0x1B)
+            'ESCAPE'      = @('Escape', 0x1B)
+            'ENTER'       = @('Enter', 0x0D)
+            'RETURN'      = @('Enter', 0x0D)
+            'TAB'         = @('Tab', 0x09)
+            'SPACE'       = @('Space', 0x20)
+            'BACKSPACE'   = @('Backspace', 0x08)
+            'DELETE'      = @('Delete', 0x2E)
+            'DEL'         = @('Delete', 0x2E)
+            'INSERT'      = @('Insert', 0x2D)
+            'HOME'        = @('Home', 0x24)
+            'END'         = @('End', 0x23)
+            'PAGEUP'      = @('PageUp', 0x21)
+            'PGUP'        = @('PageUp', 0x21)
+            'PAGEDOWN'    = @('PageDown', 0x22)
+            'PGDN'        = @('PageDown', 0x22)
+            'UP'          = @('Up', 0x26)
+            'DOWN'        = @('Down', 0x28)
+            'LEFT'        = @('Left', 0x25)
+            'RIGHT'       = @('Right', 0x27)
+            'PRINTSCREEN' = @('PrintScreen', 0x2C)
+            'PAUSE'       = @('Pause', 0x13)
+            'CAPSLOCK'    = @('CapsLock', 0x14)
+            'NUMLOCK'     = @('NumLock', 0x90)
+            'SCROLLLOCK'  = @('ScrollLock', 0x91)
+            'MINUS'       = @('Minus', 0xBD)
+            'EQUAL'       = @('Equal', 0xBB)
+            'BRACKETLEFT' = @('BracketLeft', 0xDB)
+            'BRACKETRIGHT'= @('BracketRight', 0xDD)
+            'BACKSLASH'   = @('Backslash', 0xDC)
+            'SEMICOLON'   = @('Semicolon', 0xBA)
+            'QUOTE'       = @('Quote', 0xDE)
+            'COMMA'       = @('Comma', 0xBC)
+            'PERIOD'      = @('Period', 0xBE)
+            'SLASH'       = @('Slash', 0xBF)
+            'BACKQUOTE'   = @('Backquote', 0xC0)
+            'NUMPAD0'     = @('Numpad0', 0x60)
+            'NUMPAD1'     = @('Numpad1', 0x61)
+            'NUMPAD2'     = @('Numpad2', 0x62)
+            'NUMPAD3'     = @('Numpad3', 0x63)
+            'NUMPAD4'     = @('Numpad4', 0x64)
+            'NUMPAD5'     = @('Numpad5', 0x65)
+            'NUMPAD6'     = @('Numpad6', 0x66)
+            'NUMPAD7'     = @('Numpad7', 0x67)
+            'NUMPAD8'     = @('Numpad8', 0x68)
+            'NUMPAD9'     = @('Numpad9', 0x69)
+            'MULTIPLY'    = @('Multiply', 0x6A)
+            'ADD'         = @('Add', 0x6B)
+            'SEPARATOR'   = @('Separator', 0x6C)
+            'SUBTRACT'    = @('Subtract', 0x6D)
+            'DECIMAL'     = @('Decimal', 0x6E)
+            'DIVIDE'      = @('Divide', 0x6F)
+        }
+
+        $lookupKey = $keyText.ToUpperInvariant()
+        if (-not $specialKeys.ContainsKey($lookupKey)) {
+            throw "Unsupported hotkey key: $keyText"
+        }
+        $keyName = $specialKeys[$lookupKey][0]
+        $virtualKey = [int]$specialKeys[$lookupKey][1]
+    }
+
+    $canonicalModifiers = New-Object System.Collections.Generic.List[string]
+    if (($modifiers -band 0x0002) -ne 0) { [void]$canonicalModifiers.Add('Ctrl') }
+    if (($modifiers -band 0x0001) -ne 0) { [void]$canonicalModifiers.Add('Alt') }
+    if (($modifiers -band 0x0004) -ne 0) { [void]$canonicalModifiers.Add('Shift') }
+    if (($modifiers -band 0x0008) -ne 0) { [void]$canonicalModifiers.Add('Win') }
+
+    return [pscustomobject]@{
+        Text              = '{0}+{1}' -f ($canonicalModifiers -join '+'), $keyName
+        Modifiers         = $modifiers
+        RegisterModifiers = $modifiers -bor 0x4000
+        VirtualKey        = $virtualKey
+    }
+}
+
+function Set-HotkeyBinding {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Binding,
+        [switch]$Initial
+    )
+
+    if ($null -eq $script:HotkeyWindow) {
+        Write-Log -Level ERROR -Message 'Hotkey window is not available.'
+        return $false
+    }
+
+    if ($script:HotkeyRegistered -and $null -ne $script:ActiveBinding -and $script:ActiveBinding.Text -eq $Binding.Text) {
+        return $true
+    }
+
+    $oldBinding = $script:ActiveBinding
+    $hadOldRegistration = $script:HotkeyRegistered
+    if ($script:HotkeyRegistered) {
+        $script:HotkeyWindow.UnregisterHotKey()
+        $script:HotkeyRegistered = $false
+    }
+
+    $registered = $false
+    try {
+        $registered = $script:HotkeyWindow.TryRegisterHotKey([int]$Binding.RegisterModifiers, [int]$Binding.VirtualKey)
+    } catch {
+        Write-Log -Level ERROR -Message "Hotkey registration threw for $($Binding.Text)." -Exception $_.Exception
+    }
+
+    if ($registered) {
+        $script:HotkeyRegistered = $true
+        $script:ActiveBinding = $Binding
+        $script:ActiveHotkey = $Binding.Text
+        Write-Log -Message "Registered global hotkey $($Binding.Text)."
+        return $true
+    }
+
+    $win32Error = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    Write-Log -Level ERROR -Message ('Unable to register hotkey {0}. Win32 error: {1}.' -f $Binding.Text, $win32Error)
+
+    if ($hadOldRegistration -and $null -ne $oldBinding) {
+        try {
+            if ($script:HotkeyWindow.TryRegisterHotKey([int]$oldBinding.RegisterModifiers, [int]$oldBinding.VirtualKey)) {
+                $script:HotkeyRegistered = $true
+                $script:ActiveBinding = $oldBinding
+                $script:ActiveHotkey = $oldBinding.Text
+                Write-Log -Level WARN -Message "Restored previous hotkey $($oldBinding.Text)."
+            }
+        } catch {
+            Write-Log -Level ERROR -Message 'Failed to restore the previous hotkey.' -Exception $_.Exception
+        }
+    }
+
+    return $false
+}
+
+function Apply-HotkeyText {
+    param(
+        [string]$Text,
+        [switch]$Initial
+    )
+
+    try {
+        $binding = ConvertTo-HotkeyBinding -Text $Text
+    } catch {
+        Write-Log -Level WARN -Message "Ignoring invalid hotkey '$Text': $($_.Exception.Message)"
+        if (-not $Initial) {
+            Write-ProtocolEvent -Payload ([ordered]@{
+                type    = 'hotkey-error'
+                hotkey  = [string]$Text
+                active  = [string]$script:ActiveHotkey
+                error   = [string]$_.Exception.Message
+            })
+        }
+        return $false
+    }
+
+    $applied = Set-HotkeyBinding -Binding $binding -Initial:$Initial
+    if (-not $Initial) {
+        if ($applied) {
+            Write-ProtocolEvent -Payload ([ordered]@{
+                type   = 'hotkey'
+                hotkey = $binding.Text
+            })
+        } else {
+            Write-ProtocolEvent -Payload ([ordered]@{
+                type   = 'hotkey-error'
+                hotkey = $binding.Text
+                active = [string]$script:ActiveHotkey
+                error  = 'Windows 拒绝了该快捷键，可能已被其他程序占用。'
+            })
+        }
+    }
+    return $applied
+}
+
+function Get-CaptureId {
+    return '{0}-{1}' -f (Get-Date).ToString('yyyyMMdd-HHmmss-fff'), [Guid]::NewGuid().ToString('N').Substring(0, 8)
+}
+
+function Test-CaptureId {
+    param([string]$Id)
+
+    if ([string]::IsNullOrWhiteSpace($Id)) {
+        return $false
+    }
+    if ($Id.Length -gt 160 -or $Id -eq '.' -or $Id -eq '..') {
+        return $false
+    }
+    if ($Id.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        return $false
+    }
+    if ($Id -match '[/\\]') {
+        return $false
+    }
+    return $true
+}
+
+function Get-UniqueCapturePath {
+    param(
+        [string]$Id,
+        [string]$Extension = '.png'
+    )
+
+    $candidate = Join-Path $script:StateDir ('capture-{0}{1}' -f $Id, $Extension)
+    if (-not [System.IO.File]::Exists($candidate)) {
+        return $candidate
+    }
+
+    $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    return Join-Path $script:StateDir ('capture-{0}-{1}{2}' -f $Id, $suffix, $Extension)
+}
+
+function Close-SelectionOverlay {
+    $form = $script:SelectionForm
+    $script:SelectionForm = $null
+    if ($null -eq $form) {
+        return
+    }
+
+    try {
+        if (-not $form.IsDisposed) {
+            $form.Hide()
+            $form.Close()
+            $form.Dispose()
+        }
+    } catch {
+        Write-Log -Level WARN -Message 'Error while closing the screenshot overlay.' -Exception $_.Exception
+    }
+}
+
+function Close-AllResultBubbles {
+    $ids = @($script:ResultWindows.Keys)
+    foreach ($id in $ids) {
+        $form = $script:ResultWindows[$id]
+        if ($null -ne $form) {
+            try {
+                if (-not $form.IsDisposed) {
+                    if ($null -ne $form.Tag -and $form.Tag -is [hashtable]) {
+                        Close-ResultSideCards -ResultState $form.Tag
+                    }
+                    $form.Hide()
+                    $form.Dispose()
+                }
+            } catch {
+                Write-Log -Level WARN -Message "Failed to close result bubble $id." -Exception $_.Exception
+            }
+        }
+    }
+
+    $script:ResultWindows.Clear()
+    $script:ResultPending.Clear()
+}
+
+function Complete-SelectionCapture {
+    param(
+        [Parameter(Mandatory = $true)]
+        $State,
+        [Parameter(Mandatory = $true)]
+        [System.Drawing.Rectangle]$Rectangle
+    )
+
+    if ($State.Finished) {
+        return
+    }
+    $State.Finished = $true
+
+    $width = $Rectangle.Width
+    $height = $Rectangle.Height
+    if ($width -lt 3 -or $height -lt 3) {
+        Write-Log -Message 'Selection was too small and was cancelled.'
+        Close-SelectionOverlay
+        return
+    }
+
+    $cropped = $null
+    try {
+        $cropped = $State.Bitmap.Clone($Rectangle, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $captureId = [string]$State.RequestedId
+        if ([string]::IsNullOrWhiteSpace($captureId)) {
+            $captureId = Get-CaptureId
+        }
+
+        $capturePath = Get-UniqueCapturePath -Id $captureId -Extension '.png'
+        $cropped.Save($capturePath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $actualWidth = $cropped.Width
+        $actualHeight = $cropped.Height
+
+        $requestPath = Join-Path $script:StateDir ('{0}.request.json' -f $captureId)
+        $requestPayload = @{
+            id        = $captureId
+            path      = $capturePath
+            width     = $actualWidth
+            height    = $actualHeight
+            createdAt = (Get-Date).ToString('o')
+        }
+        Write-Utf8JsonFileAtomic -Path $requestPath -Value $requestPayload
+
+        Close-SelectionOverlay
+
+        if ($script:ShowBubble) {
+            $selectionBounds = [System.Drawing.Rectangle]::new(
+                $State.Bounds.Left + $Rectangle.Left,
+                $State.Bounds.Top + $Rectangle.Top,
+                $Rectangle.Width,
+                $Rectangle.Height
+            )
+            Show-ResultBubble -Id $captureId -SelectionBounds $selectionBounds | Out-Null
+            $script:ResultPending[$captureId] = [pscustomobject]@{
+                ResultPath      = Join-Path $script:StateDir ('result-{0}.json' -f $captureId)
+                ResultSignature = $null
+            }
+        }
+
+        Write-Log -Message ('Captured {0}x{1} pixels to {2}.' -f $actualWidth, $actualHeight, $capturePath)
+        Write-ProtocolEvent -Payload ([ordered]@{
+            type   = 'capture'
+            id     = $captureId
+            path   = $capturePath
+            width  = $actualWidth
+            height = $actualHeight
+        })
+    } catch {
+        Write-Log -Level ERROR -Message 'Failed to save the selected screenshot.' -Exception $_.Exception
+        Close-SelectionOverlay
+    } finally {
+        if ($null -ne $cropped) {
+            $cropped.Dispose()
+        }
+    }
+}
+
+function Show-SelectionOverlay {
+    param([string]$RequestedId)
+
+    if ($null -ne $script:SelectionForm -and -not $script:SelectionForm.IsDisposed) {
+        return $false
+    }
+
+    # Do not include an earlier DSH result bubble in the new screenshot.
+    Close-AllResultBubbles
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 45
+
+    $bounds = [DshCapture.NativeMethods]::GetVirtualScreenBounds()
+    if ($bounds.Width -lt 1 -or $bounds.Height -lt 1) {
+        Write-Log -Level ERROR -Message "Invalid virtual screen bounds: $($bounds)."
+        return $false
+    }
+
+    $desktopBitmap = $null
+    $screenGraphics = $null
+    try {
+        $desktopBitmap = [System.Drawing.Bitmap]::new(
+            $bounds.Width,
+            $bounds.Height,
+            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
+        )
+        $screenGraphics = [System.Drawing.Graphics]::FromImage($desktopBitmap)
+        $screenGraphics.CopyFromScreen(
+            $bounds.Left,
+            $bounds.Top,
+            0,
+            0,
+            $bounds.Size,
+            [System.Drawing.CopyPixelOperation]::SourceCopy
+        )
+    } catch {
+        Write-Log -Level ERROR -Message ('Unable to capture virtual desktop at {0}.' -f $bounds) -Exception $_.Exception
+        if ($null -ne $screenGraphics) { $screenGraphics.Dispose() }
+        if ($null -ne $desktopBitmap) { $desktopBitmap.Dispose() }
+        return $false
+    } finally {
+        if ($null -ne $screenGraphics) {
+            $screenGraphics.Dispose()
+        }
+    }
+
+    $state = [pscustomobject]@{
+        Bitmap      = $desktopBitmap
+        Bounds      = $bounds
+        RequestedId = $RequestedId
+        Finished    = $false
+    }
+
+    try {
+        $form = [DshCapture.CaptureOverlayForm]::new($desktopBitmap, $bounds)
+    } catch {
+        Write-Log -Level ERROR -Message 'Unable to create the selection overlay form.' -Exception $_.Exception
+        $desktopBitmap.Dispose()
+        return $false
+    }
+
+    $form.add_SelectionCompleted({
+        param($sender, $eventArgs)
+        if ($state.Finished) {
+            return
+        }
+        Complete-SelectionCapture -State $state -Rectangle $eventArgs.Rectangle
+    }.GetNewClosure())
+
+    $form.add_SelectionCancelled({
+        param($sender, $eventArgs)
+        Write-Log -Message 'Screenshot selection cancelled.'
+        if (-not $state.Finished) {
+            $state.Finished = $true
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.RequestedId)) {
+                Write-ProtocolEvent -Payload ([ordered]@{
+                    type = 'capture-cancelled'
+                    id   = [string]$state.RequestedId
+                })
+            }
+        }
+        Close-SelectionOverlay
+    }.GetNewClosure())
+
+    $form.add_FormClosed({
+        param($sender, $eventArgs)
+        if ([object]::ReferenceEquals($script:SelectionState, $state)) {
+            $script:SelectionState = $null
+        }
+    }.GetNewClosure())
+
+    $form.add_Shown({
+        param($sender, $eventArgs)
+        $sender.Activate()
+        $sender.Focus()
+        [DshCapture.NativeMethods]::SetForegroundWindow($sender.Handle) | Out-Null
+    })
+
+    $script:SelectionState = $state
+    $script:SelectionForm = $form
+    $form.Show()
+    $form.Activate()
+    $form.Focus()
+    [DshCapture.NativeMethods]::SetForegroundWindow($form.Handle) | Out-Null
+    Write-Log -Message ('Selection overlay opened over virtual screen {0}; hwnd=0x{1:X}.' -f $bounds, $form.Handle.ToInt64())
+    return $true
+}
+
+function Show-ResultBubble {
+    param(
+        [string]$Id,
+        [System.Drawing.Rectangle]$SelectionBounds
+    )
+
+    if ($script:ResultWindows.ContainsKey($Id)) {
+        $existing = $script:ResultWindows[$Id]
+        if ($null -ne $existing -and -not $existing.IsDisposed) {
+            return $existing
+        }
+        $script:ResultWindows.Remove($Id)
+    }
+
+    $virtualBounds = [DshCapture.NativeMethods]::GetVirtualScreenBounds()
+    if ($virtualBounds.Width -lt 1 -or $virtualBounds.Height -lt 1) {
+        $virtualBounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    }
+    $layout = Get-ResultCardLayout -VirtualBounds $virtualBounds -SelectionBounds $SelectionBounds
+    $mainBounds = $layout.Main
+    $width = $mainBounds.Width
+    $palette = Get-CardPalette
+
+    $form = [DshCapture.ResultBubbleForm]::new()
+    $form.Text = 'DSH Screenshot Translation - {0}' -f $Id
+    $form.AccessibleName = 'DSH 截图翻译主卡'
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.Bounds = $mainBounds
+    $form.TopMost = $true
+    $form.CardBorderColor = $palette.Border
+    $form.ShowInTaskbar = $false
+    $form.KeyPreview = $true
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $form.BackColor = $palette.Surface
+    $form.Padding = [System.Windows.Forms.Padding]::new(7)
+    $form.MinimumSize = [System.Drawing.Size]::new(560, 420)
+    $form.MaximumSize = [System.Drawing.Size]::new([Math]::Max(560, $virtualBounds.Width - 8), [Math]::Max(420, $virtualBounds.Height - 8))
+    $contentWidth = [Math]::Max(1, $width - 14)
+
+    $header = [System.Windows.Forms.Panel]::new()
+    $header.Dock = [System.Windows.Forms.DockStyle]::Top
+    $header.Height = 44
+    $header.BackColor = $palette.Header
+    $form.Controls.Add($header)
+
+    $headerAccent = [System.Windows.Forms.Panel]::new()
+    $headerAccent.Bounds = [System.Drawing.Rectangle]::new(11, 10, 3, 24)
+    $headerAccent.BackColor = $palette.Primary
+    $header.Controls.Add($headerAccent)
+
+    $titleLabel = [System.Windows.Forms.Label]::new()
+    $titleLabel.Text = '截图翻译'
+    $titleLabel.AccessibleName = '截图翻译'
+    $titleLabel.ForeColor = $palette.Text
+    $titleLabel.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9.5, [System.Drawing.FontStyle]::Regular)
+    $titleLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $titleLabel.AutoSize = $false
+    $titleLabel.Bounds = [System.Drawing.Rectangle]::new(23, 0, [Math]::Max(88, $contentWidth - 175), 44)
+    $titleLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($titleLabel)
+
+    $sourceTypeBadge = [DshCapture.ResultPillTag]::new()
+    $sourceTypeBadge.Name = 'ResultSourceType'
+    $sourceTypeBadge.Text = '分析中'
+    $sourceTypeBadge.ForeColor = $palette.Primary
+    $sourceTypeBadge.BackColor = $palette.Header
+    $sourceTypeBadge.FillColor = $palette.PrimarySoft
+    $sourceTypeBadge.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 8, [System.Drawing.FontStyle]::Regular)
+    $sourceTypeBadge.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 152, 10, 56, 24)
+    $sourceTypeBadge.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($sourceTypeBadge)
+
+    $settingsButton = [DshCapture.ResultIconButton]::new()
+    $settingsButton.Text = '⚙'
+    $settingsButton.AccessibleName = '翻译交互设置'
+    $settingsButton.IconKind = 'gear'
+    $settingsButton.BackColor = $palette.Header
+    $settingsButton.FillColor = $palette.Header
+    $settingsButton.HoverFillColor = $palette.Hover
+    $settingsButton.PressedFillColor = $palette.Pressed
+    $settingsButton.CaptionColor = $palette.TextMuted
+    $settingsButton.CornerRadius = 18
+    $settingsButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 88, 4, 36, 36)
+    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($settingsButton)
+
+    $closeButton = [DshCapture.ResultIconButton]::new()
+    $closeButton.Text = '×'
+    $closeButton.AccessibleName = '关闭截图翻译结果'
+    $closeButton.IconKind = 'close'
+    $closeButton.BackColor = $palette.Header
+    $closeButton.FillColor = $palette.Header
+    $closeButton.HoverFillColor = $palette.Hover
+    $closeButton.PressedFillColor = $palette.Pressed
+    $closeButton.CaptionColor = $palette.TextMuted
+    $closeButton.CornerRadius = 18
+    $closeButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 44, 4, 36, 36)
+    $closeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($closeButton)
+
+    $headerDivider = [System.Windows.Forms.Panel]::new()
+    $headerDivider.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $headerDivider.Height = 1
+    $headerDivider.BackColor = $palette.Border
+    $header.Controls.Add($headerDivider)
+    $headerDivider.BringToFront()
+
+    $footer = [System.Windows.Forms.Panel]::new()
+    $footer.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $footer.Height = 58
+    $footer.BackColor = $palette.Header
+    $form.Controls.Add($footer)
+
+    $footerDivider = [System.Windows.Forms.Panel]::new()
+    $footerDivider.Dock = [System.Windows.Forms.DockStyle]::Top
+    $footerDivider.Height = 1
+    $footerDivider.BackColor = $palette.Border
+    $footer.Controls.Add($footerDivider)
+
+    $statusLabel = [System.Windows.Forms.Label]::new()
+    $statusLabel.Text = '正在分析选区 · · ·'
+    $statusLabel.ForeColor = $palette.TextMuted
+    $statusLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $statusLabel.AutoEllipsis = $true
+    $statusLabel.AutoSize = $false
+    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(13, 7, [Math]::Max(80, $contentWidth - 138), 20)
+    $statusLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $footer.Controls.Add($statusLabel)
+
+    $modelLabel = [System.Windows.Forms.Label]::new()
+    $modelLabel.Text = ''
+    $modelLabel.ForeColor = $palette.TextFaint
+    $modelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
+    $modelLabel.AutoEllipsis = $true
+    $modelLabel.AutoSize = $false
+    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(13, 28, [Math]::Max(80, $contentWidth - 138), 20)
+    $modelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $footer.Controls.Add($modelLabel)
+
+    $copyButton = [DshCapture.ResultPillButton]::new()
+    $copyButton.Text = '复制全部'
+    $copyButton.AccessibleName = '复制完整翻译结果'
+    $copyButton.Enabled = $false
+    $copyButton.BackColor = $palette.Header
+    $copyButton.FillColor = $palette.Primary
+    $copyButton.HoverFillColor = $palette.PrimaryHover
+    $copyButton.PressedFillColor = [System.Drawing.Color]::FromArgb(
+        [Math]::Max(0, $palette.Primary.R - 18),
+        [Math]::Max(0, $palette.Primary.G - 18),
+        [Math]::Max(0, $palette.Primary.B - 18)
+    )
+    $copyButton.CaptionColor = [System.Drawing.Color]::White
+    $copyButton.ForeColor = [System.Drawing.Color]::White
+    $copyButton.CornerRadius = 11
+    $copyButton.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9, [System.Drawing.FontStyle]::Regular)
+    $copyButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 116, 12, 103, 34)
+    $copyButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $footer.Controls.Add($copyButton)
+
+    $contentHost = [System.Windows.Forms.Panel]::new()
+    $contentHost.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $contentHost.Padding = [System.Windows.Forms.Padding]::new(16, 10, 16, 10)
+    $contentHost.BackColor = $palette.Surface
+    $form.Controls.Add($contentHost)
+    $contentHost.BringToFront()
+
+    $contentLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+    $contentLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $contentLayout.ColumnCount = 1
+    $contentLayout.RowCount = 3
+    $contentLayout.Margin = [System.Windows.Forms.Padding]::new(0)
+    $contentLayout.Padding = [System.Windows.Forms.Padding]::new(0)
+    [void]$contentLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    [void]$contentLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 108))
+    [void]$contentLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 9))
+    [void]$contentLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    $originalRowStyle = $contentLayout.RowStyles[0]
+    $originalSplitterRowStyle = $contentLayout.RowStyles[1]
+    $contentHost.Controls.Add($contentLayout)
+
+    $interactionSettingsPanel = [DshCapture.ResultRoundedPanel]::new()
+    $interactionSettingsPanel.Name = 'ResultInteractionSettings'
+    $interactionSettingsPanel.AccessibleName = '翻译交互设置'
+    $interactionSettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
+        [Math]::Max(8, $contentWidth - 248),
+        49,
+        240,
+        142
+    )
+    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $interactionSettingsPanel.BackColor = $palette.Surface
+    $interactionSettingsPanel.FillColor = $palette.Surface
+    $interactionSettingsPanel.BorderColor = $palette.Border
+    $interactionSettingsPanel.CornerRadius = 14
+    $interactionSettingsPanel.Visible = $false
+    $form.Controls.Add($interactionSettingsPanel)
+    $interactionSettingsPanel.BringToFront()
+
+    $interactionTitle = [System.Windows.Forms.Label]::new()
+    $interactionTitle.Text = '阅读交互'
+    $interactionTitle.ForeColor = $palette.Text
+    $interactionTitle.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9.5)
+    $interactionTitle.Bounds = [System.Drawing.Rectangle]::new(12, 9, 120, 22)
+    $interactionSettingsPanel.Controls.Add($interactionTitle)
+
+    $hoverLookupLabel = [System.Windows.Forms.Label]::new()
+    $hoverLookupLabel.Text = '悬停查词'
+    $hoverLookupLabel.ForeColor = $palette.Text
+    $hoverLookupLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $hoverLookupLabel.Bounds = [System.Drawing.Rectangle]::new(12, 37, 130, 24)
+    $interactionSettingsPanel.Controls.Add($hoverLookupLabel)
+    $hoverLookupToggle = [DshCapture.ResultToggleSwitch]::new()
+    $hoverLookupToggle.Name = 'ResultHoverLookupToggle'
+    $hoverLookupToggle.Text = '悬停查词开关'
+    $hoverLookupToggle.AccessibleName = '悬停查词'
+    $hoverLookupToggle.TrackOnColor = $palette.Primary
+    $hoverLookupToggle.Bounds = [System.Drawing.Rectangle]::new(182, 37, 44, 24)
+    $interactionSettingsPanel.Controls.Add($hoverLookupToggle)
+
+    $selectionLookupLabel = [System.Windows.Forms.Label]::new()
+    $selectionLookupLabel.Text = '划词查词'
+    $selectionLookupLabel.ForeColor = $palette.Text
+    $selectionLookupLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $selectionLookupLabel.Bounds = [System.Drawing.Rectangle]::new(12, 70, 130, 24)
+    $interactionSettingsPanel.Controls.Add($selectionLookupLabel)
+    $selectionLookupToggle = [DshCapture.ResultToggleSwitch]::new()
+    $selectionLookupToggle.Name = 'ResultSelectionLookupToggle'
+    $selectionLookupToggle.Text = '划词查词开关'
+    $selectionLookupToggle.AccessibleName = '划词查词'
+    $selectionLookupToggle.TrackOnColor = $palette.Primary
+    $selectionLookupToggle.Bounds = [System.Drawing.Rectangle]::new(182, 70, 44, 24)
+    $interactionSettingsPanel.Controls.Add($selectionLookupToggle)
+
+    $fontScaleLabel = [System.Windows.Forms.Label]::new()
+    $fontScaleLabel.Text = '字号'
+    $fontScaleLabel.ForeColor = $palette.Text
+    $fontScaleLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $fontScaleLabel.Bounds = [System.Drawing.Rectangle]::new(12, 108, 50, 24)
+    $interactionSettingsPanel.Controls.Add($fontScaleLabel)
+    $fontDecreaseButton = [DshCapture.ResultPillButton]::new()
+    $fontDecreaseButton.Text = '−'
+    $fontDecreaseButton.AccessibleName = '缩小结果字号'
+    $fontDecreaseButton.BackColor = $palette.Surface
+    $fontDecreaseButton.FillColor = $palette.SurfaceMuted
+    $fontDecreaseButton.HoverFillColor = $palette.Hover
+    $fontDecreaseButton.PressedFillColor = $palette.Pressed
+    $fontDecreaseButton.CaptionColor = $palette.Text
+    $fontDecreaseButton.CornerRadius = 8
+    $fontDecreaseButton.ForeColor = $palette.Text
+    $fontDecreaseButton.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 10)
+    $fontDecreaseButton.Bounds = [System.Drawing.Rectangle]::new(80, 106, 36, 26)
+    $interactionSettingsPanel.Controls.Add($fontDecreaseButton)
+    $fontScaleValueLabel = [System.Windows.Forms.Label]::new()
+    $fontScaleValueLabel.Text = '110%'
+    $fontScaleValueLabel.ForeColor = $palette.TextMuted
+    $fontScaleValueLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $fontScaleValueLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $fontScaleValueLabel.Bounds = [System.Drawing.Rectangle]::new(120, 108, 52, 22)
+    $interactionSettingsPanel.Controls.Add($fontScaleValueLabel)
+    $fontIncreaseButton = [DshCapture.ResultPillButton]::new()
+    $fontIncreaseButton.Text = '+'
+    $fontIncreaseButton.AccessibleName = '放大结果字号'
+    $fontIncreaseButton.BackColor = $palette.Surface
+    $fontIncreaseButton.FillColor = $palette.SurfaceMuted
+    $fontIncreaseButton.HoverFillColor = $palette.Hover
+    $fontIncreaseButton.PressedFillColor = $palette.Pressed
+    $fontIncreaseButton.CaptionColor = $palette.Text
+    $fontIncreaseButton.CornerRadius = 8
+    $fontIncreaseButton.ForeColor = $palette.Text
+    $fontIncreaseButton.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 10)
+    $fontIncreaseButton.Bounds = [System.Drawing.Rectangle]::new(176, 106, 36, 26)
+    $interactionSettingsPanel.Controls.Add($fontIncreaseButton)
+
+    $originalBody = [System.Windows.Forms.RichTextBox]::new()
+    $originalBody.Name = 'ResultOriginalBody'
+    $originalBody.AccessibleName = '识别原文'
+    $originalBody.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $originalBody.ReadOnly = $true
+    $originalBody.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $originalBody.BackColor = $palette.SurfaceMuted
+    $originalBody.ForeColor = $palette.Text
+    $originalBody.Font = [System.Drawing.Font]::new('Segoe UI', 10)
+    $originalBody.WordWrap = $true
+    $originalBody.DetectUrls = $false
+    $originalBody.ScrollBars = [System.Windows.Forms.RichTextBoxScrollBars]::None
+    $originalBody.HideSelection = $false
+    $originalBody.Margin = [System.Windows.Forms.Padding]::new(0)
+    $originalBody.Text = ''
+    $originalPanel = [DshCapture.ResultRoundedPanel]::new()
+    $originalPanel.Name = 'ResultOriginalPanel'
+    $originalPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $originalPanel.Margin = [System.Windows.Forms.Padding]::new(0)
+    $originalPanel.Padding = [System.Windows.Forms.Padding]::new(9, 6, 9, 6)
+    $originalPanel.BackColor = $palette.Surface
+    $originalPanel.FillColor = $palette.SurfaceMuted
+    $originalPanel.BorderColor = $palette.Border
+    $originalPanel.CornerRadius = 10
+    $originalPanel.Controls.Add($originalBody)
+    $contentLayout.Controls.Add($originalPanel, 0, 0)
+
+    $originalSplitter = [System.Windows.Forms.Panel]::new()
+    $originalSplitter.Name = 'ResultOriginalSplitter'
+    $originalSplitter.Text = '拖动调整原文高度'
+    $originalSplitter.AccessibleName = '拖动调整原文区域高度'
+    $originalSplitter.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $originalSplitter.Cursor = [System.Windows.Forms.Cursors]::SizeNS
+    $originalSplitter.BackColor = $palette.Surface
+    $originalSplitter.Margin = [System.Windows.Forms.Padding]::new(0)
+    $contentLayout.Controls.Add($originalSplitter, 0, 1)
+
+    $tabLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+    $tabLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tabLayout.ColumnCount = 1
+    $tabLayout.RowCount = 2
+    $tabLayout.Margin = [System.Windows.Forms.Padding]::new(0)
+    $tabLayout.Padding = [System.Windows.Forms.Padding]::new(0)
+    [void]$tabLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    [void]$tabLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 40))
+    [void]$tabLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    $tabRowStyle = $tabLayout.RowStyles[0]
+    $contentLayout.Controls.Add($tabLayout, 0, 2)
+
+    $tabBar = [System.Windows.Forms.FlowLayoutPanel]::new()
+    $tabBar.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tabBar.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+    $tabBar.WrapContents = $false
+    $tabBar.Padding = [System.Windows.Forms.Padding]::new(0, 4, 0, 0)
+    $tabBar.Margin = [System.Windows.Forms.Padding]::new(0)
+    $tabBar.BackColor = $palette.Surface
+    $tabLayout.Controls.Add($tabBar, 0, 0)
+
+    $tabHost = [System.Windows.Forms.Panel]::new()
+    $tabHost.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tabHost.BackColor = $palette.Surface
+    $tabHost.Margin = [System.Windows.Forms.Padding]::new(0)
+    $tabLayout.Controls.Add($tabHost, 0, 1)
+
+    $bodyText = New-ResultPaneText -Name 'ResultTranslationBody' -AccessibleName '译文' -FontSize 11
+    $bodyText.Text = '正在分析选中的屏幕区域…'
+    $wordBodyText = New-ResultPaneText -Name 'ResultWordsBody' -AccessibleName '单词释义内容' -FontSize 9.5
+    $wordBodyText.Text = '正在整理单词释义…'
+    $meaningBodyText = New-ResultPaneText -Name 'ResultMeaningBody' -AccessibleName '意思拆解内容' -FontSize 9.5
+    $meaningBodyText.Text = '正在整理意思拆解…'
+
+    $translationPanel = [System.Windows.Forms.Panel]::new()
+    $translationPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $translationPanel.BackColor = $palette.Surface
+    $translationPanel.Controls.Add($bodyText)
+    $wordPanel = [System.Windows.Forms.Panel]::new()
+    $wordPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $wordPanel.BackColor = $palette.Surface
+    $wordSourceLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+    $wordSourceLayout.Name = 'ResultWordSourceBar'
+    $wordSourceLayout.Dock = [System.Windows.Forms.DockStyle]::Top
+    $wordSourceLayout.Height = 0
+    $wordSourceLayout.Visible = $false
+    $wordSourceLayout.ColumnCount = 2
+    $wordSourceLayout.RowCount = 1
+    $wordSourceLayout.Padding = [System.Windows.Forms.Padding]::new(0, 2, 0, 4)
+    $wordSourceLayout.Margin = [System.Windows.Forms.Padding]::new(0)
+    [void]$wordSourceLayout.ColumnStyles.Add(
+        [System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::AutoSize)
+    )
+    [void]$wordSourceLayout.ColumnStyles.Add(
+        [System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100)
+    )
+    $wordSourceLabel = [System.Windows.Forms.Label]::new()
+    $wordSourceLabel.Text = '词典来源'
+    $wordSourceLabel.AccessibleName = '词典来源'
+    $wordSourceLabel.AutoSize = $true
+    $wordSourceLabel.ForeColor = $palette.TextMuted
+    $wordSourceLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8.5)
+    $wordSourceLabel.Margin = [System.Windows.Forms.Padding]::new(0, 5, 8, 0)
+    $wordSourceLayout.Controls.Add($wordSourceLabel, 0, 0)
+    $wordSourceFlow = [System.Windows.Forms.FlowLayoutPanel]::new()
+    $wordSourceFlow.Name = 'ResultWordSourceTags'
+    $wordSourceFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $wordSourceFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+    $wordSourceFlow.WrapContents = $false
+    $wordSourceFlow.AutoScroll = $false
+    $wordSourceFlow.Margin = [System.Windows.Forms.Padding]::new(0)
+    $wordSourceFlow.Padding = [System.Windows.Forms.Padding]::new(0)
+    $wordSourceFlow.BackColor = $palette.Surface
+    $wordSourceLayout.Controls.Add($wordSourceFlow, 1, 0)
+    $wordPanel.Controls.Add($wordBodyText)
+    $wordPanel.Controls.Add($wordSourceLayout)
+    $meaningPanel = [System.Windows.Forms.Panel]::new()
+    $meaningPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $meaningPanel.BackColor = $palette.Surface
+    $meaningPanel.Controls.Add($meaningBodyText)
+    $tabHost.Controls.Add($translationPanel)
+    $tabHost.Controls.Add($wordPanel)
+    $tabHost.Controls.Add($meaningPanel)
+
+    $paneButtons = @{}
+    $panePanels = @{
+        translation = $translationPanel
+        words       = $wordPanel
+        meaning     = $meaningPanel
+    }
+    foreach ($tabDefinition in @(
+        [pscustomobject]@{ Kind = 'translation'; Text = '译文' },
+        [pscustomobject]@{ Kind = 'words'; Text = '单词释义' },
+        [pscustomobject]@{ Kind = 'meaning'; Text = '意思拆解' }
+    )) {
+        $button = [DshCapture.ResultPillButton]::new()
+        $button.Text = $tabDefinition.Text
+        $button.AccessibleName = '切换到{0}' -f $tabDefinition.Text
+        $button.Width = if ($tabDefinition.Kind -eq 'translation') { 82 } else { 108 }
+        $button.Height = 30
+        $button.Margin = [System.Windows.Forms.Padding]::new(0, 0, 6, 0)
+        $button.BackColor = $palette.Surface
+        $button.FillColor = $palette.SurfaceMuted
+        $button.HoverFillColor = $palette.Hover
+        $button.PressedFillColor = $palette.Pressed
+        $button.CaptionColor = $palette.TextMuted
+        $button.CornerRadius = 9
+        $button.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9)
+        $button.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $tabBar.Controls.Add($button)
+        $paneButtons[$tabDefinition.Kind] = $button
+    }
+
+    $sideForms = New-Object System.Collections.Generic.List[System.Windows.Forms.Form]
+    $state = @{
+        Id                 = $Id
+        Body               = $bodyText
+        WordBody           = $wordBodyText
+        MeaningBody        = $meaningBodyText
+        OriginalBody       = $originalBody
+        OriginalSplitter   = $originalSplitter
+        OriginalRowStyle   = $originalRowStyle
+        OriginalSplitterRowStyle = $originalSplitterRowStyle
+        OriginalHeight     = 108
+        OriginalWheelAccumulator = 0
+        OriginalExpanded   = $true
+        FontScale          = [int]$script:ResultFontScale
+        HoverLookupEnabled = [bool]$script:HoverLookupEnabled
+        SelectionLookupEnabled = [bool]$script:SelectionLookupEnabled
+        SyncingInteractionSettings = $false
+        SettingsPanel      = $interactionSettingsPanel
+        SettingsButton     = $settingsButton
+        HoverToggle        = $hoverLookupToggle
+        SelectionToggle    = $selectionLookupToggle
+        FontScaleLabel     = $fontScaleValueLabel
+        FontDecrease       = $fontDecreaseButton
+        FontIncrease       = $fontIncreaseButton
+        SourceTypeBadge    = $sourceTypeBadge
+        Footer             = $footer
+        Status             = $statusLabel
+        Model              = $modelLabel
+        Copy               = $copyButton
+        TabLayout          = $tabLayout
+        TabRowStyle        = $tabRowStyle
+        WordRichText       = ''
+        MeaningRichText    = ''
+        WordSourceLayout   = $wordSourceLayout
+        WordSourceLabel    = $wordSourceLabel
+        WordSourceFlow     = $wordSourceFlow
+        WordSources        = @()
+        Form               = $form
+        ResultReady        = $false
+        ClipboardText      = ''
+        VirtualBounds      = $virtualBounds
+        SelectionBounds    = $SelectionBounds
+        Layout              = $layout
+        ContentLayout       = $contentLayout
+        SideForms           = $sideForms
+        PanePanels          = $panePanels
+        PaneButtons         = $paneButtons
+        ActivePane          = 'translation'
+        WordCard            = $null
+        WordEntries         = @()
+        WordLookup          = @{}
+        DictionaryLookupReady = $false
+        LastHoverWord       = ''
+        LastSelectionKey    = ''
+        PendingHoverWord    = ''
+        PendingSelectionText = ''
+        LookupTimer         = [System.Windows.Forms.Timer]::new()
+        ResizeLogTimer      = [System.Windows.Forms.Timer]::new()
+        UserMoved           = $false
+        Closing             = $false
+    }
+    foreach ($kind in @('translation', 'words', 'meaning')) {
+        $paneKind = $kind
+        $paneButtons[$kind].Add_Click({
+            Set-ResultPane -ResultState $state -Kind $paneKind
+        }.GetNewClosure())
+    }
+    Set-ResultPane -ResultState $state -Kind 'translation'
+    Apply-ResultInteractionSettings -ResultState $state
+    $originalSplitterDrag = @{
+        Active = $false
+        StartY = 0
+        StartHeight = [int]$state.OriginalHeight
+    }
+    $publishLookupPreferences = {
+        Write-ProtocolEvent -Payload ([ordered]@{
+            type             = 'lookup-settings'
+            hoverLookup      = [bool]$state.HoverLookupEnabled
+            selectionLookup  = [bool]$state.SelectionLookupEnabled
+            fontScale        = [int]$state.FontScale
+        })
+    }.GetNewClosure()
+
+    $settingsButton.Add_Click({
+        $state.SettingsPanel.Visible = -not $state.SettingsPanel.Visible
+        if ($state.SettingsPanel.Visible) {
+            $state.SettingsPanel.BringToFront()
+        }
+    }.GetNewClosure())
+
+    $hoverLookupToggle.Add_CheckedChanged({
+        param($sender, $eventArgs)
+        if ($state.SyncingInteractionSettings) { return }
+        $state.HoverLookupEnabled = [bool]$sender.Checked
+        $script:HoverLookupEnabled = $state.HoverLookupEnabled
+        if (-not $state.HoverLookupEnabled) {
+            $state.PendingHoverWord = ''
+            $state.LastHoverWord = ''
+            if ([string]::IsNullOrWhiteSpace([string]$state.PendingSelectionText)) {
+                $state.LookupTimer.Stop()
+            }
+        }
+        & $publishLookupPreferences
+    }.GetNewClosure())
+
+    $selectionLookupToggle.Add_CheckedChanged({
+        param($sender, $eventArgs)
+        if ($state.SyncingInteractionSettings) { return }
+        $state.SelectionLookupEnabled = [bool]$sender.Checked
+        $script:SelectionLookupEnabled = $state.SelectionLookupEnabled
+        if (-not $state.SelectionLookupEnabled) {
+            $state.PendingSelectionText = ''
+            $state.LastSelectionKey = ''
+            if ([string]::IsNullOrWhiteSpace([string]$state.PendingHoverWord)) {
+                $state.LookupTimer.Stop()
+            }
+        }
+        & $publishLookupPreferences
+    }.GetNewClosure())
+
+    $changeResultFontScale = {
+        param([int]$Delta)
+        $nextScale = [Math]::Min(160, [Math]::Max(80, [int]$state.FontScale + $Delta))
+        if ($nextScale -eq [int]$state.FontScale) { return }
+        $state.FontScale = $nextScale
+        $script:ResultFontScale = $nextScale
+        Apply-ResultInteractionSettings -ResultState $state
+        & $publishLookupPreferences
+    }.GetNewClosure()
+    $fontDecreaseButton.Add_Click({ & $changeResultFontScale -Delta -5 }.GetNewClosure())
+    $fontIncreaseButton.Add_Click({ & $changeResultFontScale -Delta 5 }.GetNewClosure())
+
+    $state.LookupTimer.Interval = 260
+    $state.LookupTimer.Add_Tick({
+        $state.LookupTimer.Stop()
+        if (-not $state.DictionaryLookupReady) { return }
+        $hovered = [string]$state.PendingHoverWord
+        $selected = [string]$state.PendingSelectionText
+        $state.PendingHoverWord = ''
+        $state.PendingSelectionText = ''
+        if (-not [string]::IsNullOrWhiteSpace($selected)) {
+            $selectionKey = ConvertTo-WordLookupKey -Text $selected
+            if (-not [string]::IsNullOrWhiteSpace($selectionKey) -and
+                $selectionKey -ne $state.LastSelectionKey) {
+                $state.LastSelectionKey = $selectionKey
+                $state.LastHoverWord = ''
+                [void](Update-WordLookupCard -ResultState $state -Query $selected -Mode 'selection')
+            }
+            return
+        }
+        if (-not [string]::IsNullOrWhiteSpace($hovered) -and
+            $hovered -ne $state.LastHoverWord) {
+            $state.LastHoverWord = $hovered
+            [void](Update-WordLookupCard -ResultState $state -Query $hovered -Mode 'hover')
+        }
+    }.GetNewClosure())
+
+    $state.ResizeLogTimer.Interval = 250
+    $state.ResizeLogTimer.Add_Tick({
+        $state.ResizeLogTimer.Stop()
+        if ($form.IsDisposed) { return }
+        Write-Log -Message (
+            'Result window resized: {0}x{1}' -f $form.Width, $form.Height
+        )
+    }.GetNewClosure())
+    $form.Add_Resize({
+        param($sender, $eventArgs)
+        if ($form.IsDisposed) { return }
+        if ($state.OriginalExpanded -and $contentLayout.ClientSize.Height -gt 250) {
+            $maximumOriginalHeight = [Math]::Max(80, $contentLayout.ClientSize.Height - 190)
+            if ([int]$state.OriginalHeight -gt $maximumOriginalHeight) {
+                $state.OriginalHeight = $maximumOriginalHeight
+                $state.OriginalRowStyle.Height = $maximumOriginalHeight
+            }
+        }
+        $state.ResizeLogTimer.Stop()
+        $state.ResizeLogTimer.Start()
+    }.GetNewClosure())
+    $form.Add_Shown({
+        param($sender, $eventArgs)
+        Set-ResultWindowTopMost -Form $form
+    }.GetNewClosure())
+
+    $form.Tag = $state
+    $script:ResultWindows[$Id] = $form
+
+    $originalBody.Add_MouseDown({
+        param($sender, $eventArgs)
+        $state.LookupTimer.Stop()
+        $state.PendingHoverWord = ''
+        $state.PendingSelectionText = ''
+    }.GetNewClosure())
+
+    $originalBody.Add_MouseMove({
+        param($sender, $eventArgs)
+        if (-not $state.DictionaryLookupReady -or
+            -not $state.HoverLookupEnabled -or
+            [System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None -or
+            -not [string]::IsNullOrWhiteSpace([string]$sender.SelectedText)) { return }
+        $clientPoint = $sender.PointToClient([System.Windows.Forms.Cursor]::Position)
+        $characterIndex = $sender.GetCharIndexFromPosition($clientPoint)
+        $hoveredWord = Get-WordAtCharacterIndex -TextBox $sender `
+            -CharacterIndex $characterIndex -KnownWords @($state.WordEntries)
+        if ([string]::IsNullOrWhiteSpace($hoveredWord) -or $hoveredWord -eq $state.LastHoverWord) {
+            return
+        }
+        if ($hoveredWord -eq $state.PendingHoverWord -and $state.LookupTimer.Enabled) {
+            return
+        }
+        $state.PendingHoverWord = $hoveredWord
+        $state.PendingSelectionText = ''
+        $state.LookupTimer.Stop()
+        $state.LookupTimer.Start()
+    }.GetNewClosure())
+
+    $originalBody.Add_SelectionChanged({
+        param($sender, $eventArgs)
+        if (-not $state.DictionaryLookupReady -or -not $state.SelectionLookupEnabled) { return }
+        $selectedText = [string]$sender.SelectedText
+        if ([string]::IsNullOrWhiteSpace($selectedText) -or $selectedText.Length -gt 300) {
+            $state.PendingSelectionText = ''
+            $state.PendingHoverWord = ''
+            $state.LookupTimer.Stop()
+            return
+        }
+        $selectionKey = ConvertTo-WordLookupKey -Text $selectedText
+        if ([string]::IsNullOrWhiteSpace($selectionKey) -or $selectionKey -eq $state.LastSelectionKey) {
+            return
+        }
+        $state.PendingSelectionText = $selectedText
+        $state.PendingHoverWord = ''
+        if ([System.Windows.Forms.Control]::MouseButtons -eq [System.Windows.Forms.MouseButtons]::None) {
+            $state.LookupTimer.Stop()
+            $state.LookupTimer.Start()
+        }
+    }.GetNewClosure())
+
+    $originalBody.Add_MouseUp({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+        if (-not $state.DictionaryLookupReady -or -not $state.SelectionLookupEnabled) { return }
+        $selectedText = [string]$sender.SelectedText
+        if ([string]::IsNullOrWhiteSpace($selectedText) -or $selectedText.Length -gt 300) { return }
+        $state.PendingSelectionText = $selectedText
+        $state.PendingHoverWord = ''
+        $state.LookupTimer.Stop()
+        $state.LookupTimer.Start()
+    }.GetNewClosure())
+
+    $originalBody.Add_MouseWheel({
+        param($sender, $eventArgs)
+        if ($sender.TextLength -eq 0 -or $eventArgs.Delta -eq 0) { return }
+        $lineCount = [Math]::Max(1, [int][Math]::Ceiling([Math]::Abs($eventArgs.Delta) / 40.0))
+        $scrollCommand = if ($eventArgs.Delta -gt 0) { 0 } else { 1 }
+        for ($line = 0; $line -lt $lineCount; $line++) {
+            [void][DshCapture.NativeMethods]::SendMessage(
+                $sender.Handle,
+                0x0115,
+                [IntPtr]$scrollCommand,
+                [IntPtr]::Zero
+            )
+        }
+        if ($eventArgs -is [System.Windows.Forms.HandledMouseEventArgs]) {
+            $eventArgs.Handled = $true
+        }
+    }.GetNewClosure())
+
+    $originalSplitter.Add_MouseDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+        $originalSplitterDrag.Active = $true
+        $originalSplitterDrag.StartY = [System.Windows.Forms.Cursor]::Position.Y
+        $originalSplitterDrag.StartHeight = [int]$state.OriginalHeight
+        $sender.BackColor = $palette.PrimarySoft
+        $sender.Capture = $true
+    }.GetNewClosure())
+
+    $originalSplitter.Add_MouseMove({
+        param($sender, $eventArgs)
+        if (-not $originalSplitterDrag.Active) { return }
+        $maximumHeight = [Math]::Max(80, $contentLayout.ClientSize.Height - 190)
+        $requestedHeight = $originalSplitterDrag.StartHeight +
+            ([System.Windows.Forms.Cursor]::Position.Y - $originalSplitterDrag.StartY)
+        $newHeight = [Math]::Min($maximumHeight, [Math]::Max(56, $requestedHeight))
+        if ($newHeight -ne [int]$state.OriginalHeight) {
+            $state.OriginalHeight = $newHeight
+            $state.OriginalRowStyle.Height = $newHeight
+        }
+    }.GetNewClosure())
+
+    $originalSplitter.Add_MouseUp({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+        $originalSplitterDrag.Active = $false
+        $sender.Capture = $false
+        $sender.BackColor = $palette.Surface
+        Write-Log -Message (
+            'Result original text height changed for {0}: {1}px.' -f
+            $state.Id, [int]$state.OriginalHeight
+        )
+    }.GetNewClosure())
+
+    $originalSplitter.Add_MouseEnter({
+        param($sender, $eventArgs)
+        if (-not $originalSplitterDrag.Active) { $sender.BackColor = $palette.PrimarySoft }
+    }.GetNewClosure())
+
+    $originalSplitter.Add_MouseLeave({
+        param($sender, $eventArgs)
+        if (-not $originalSplitterDrag.Active) { $sender.BackColor = $palette.Surface }
+    }.GetNewClosure())
+
+    $originalSplitter.Add_Paint({
+        param($sender, $eventArgs)
+        $eventArgs.Graphics.Clear($sender.BackColor)
+        $pen = [System.Drawing.Pen]::new($palette.Primary, 1)
+        try {
+            $centerX = [int]($sender.ClientSize.Width / 2)
+            $centerY = [int]($sender.ClientSize.Height / 2)
+            foreach ($offset in @(-5, 0, 5)) {
+                $eventArgs.Graphics.DrawLine(
+                    $pen,
+                    $centerX - 17,
+                    $centerY + $offset,
+                    $centerX + 17,
+                    $centerY + $offset
+                )
+            }
+        } finally {
+            $pen.Dispose()
+        }
+    }.GetNewClosure())
+
+    $closeButton.Add_Click({
+        Write-Log -Message "Result close button clicked for $($state.Id)."
+        Close-ResultSideCards -ResultState $state
+        $form.Close()
+    }.GetNewClosure())
+
+    $copyButton.Add_Click({
+        try {
+            if ([string]::IsNullOrWhiteSpace([string]$state.ClipboardText)) {
+                return
+            }
+            [System.Windows.Forms.Clipboard]::SetText([string]$state.ClipboardText)
+            $state.Status.Text = '完整结果已复制'
+            $state.Status.ForeColor = $palette.Success
+        } catch {
+            $state.Status.Text = '复制失败'
+            $state.Status.ForeColor = $palette.Error
+            Write-Log -Level WARN -Message "Could not copy result $($state.Id)." -Exception $_.Exception
+        }
+    }.GetNewClosure())
+
+    $form.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+            $eventArgs.SuppressKeyPress = $true
+            if ($null -ne $state.SettingsPanel -and $state.SettingsPanel.Visible) {
+                $state.SettingsPanel.Visible = $false
+                return
+            }
+            Close-ResultSideCards -ResultState $state
+            $form.Close()
+        }
+    }.GetNewClosure())
+
+    $resultPendingRegistry = $script:ResultPending
+    $resultWindowRegistry = $script:ResultWindows
+    $form.Add_FormClosed({
+        param($sender, $eventArgs)
+        try {
+            if ($null -ne $state.LookupTimer) {
+                $state.LookupTimer.Stop()
+                $state.LookupTimer.Dispose()
+            }
+            if ($null -ne $state.ResizeLogTimer) {
+                $state.ResizeLogTimer.Stop()
+                $state.ResizeLogTimer.Dispose()
+            }
+            if (-not $state.Closing) {
+                $state.Closing = $true
+                Close-ResultSideCards -ResultState $state
+            }
+            if ($null -ne $resultPendingRegistry -and $resultPendingRegistry.ContainsKey($Id)) {
+                $resultPendingRegistry.Remove($Id)
+            }
+            if ($null -ne $resultWindowRegistry -and $resultWindowRegistry.ContainsKey($Id)) {
+                $resultWindowRegistry.Remove($Id)
+            }
+            Write-Log -Message "Result bubble closed for $Id."
+        } catch {
+            $failureLine = if ($null -ne $_.InvocationInfo) {
+                [int]$_.InvocationInfo.ScriptLineNumber
+            } else {
+                0
+            }
+            Write-Log -Level ERROR -Message (
+                "Result bubble cleanup failed for {0} at line {1}." -f $Id, $failureLine
+            ) -Exception $_.Exception
+        }
+    }.GetNewClosure())
+
+    Add-CardDragBehavior -Form $form -DragControls @($header, $headerAccent, $titleLabel) `
+        -VirtualBounds $virtualBounds -ResultState $state
+
+    $form.Show()
+    Set-ResultWindowTopMost -Form $form
+    $form.Activate()
+    Write-Log -Message ('Result bubble opened for {0}; hwnd=0x{1:X}.' -f $Id, $form.Handle.ToInt64())
+    Write-Log -Message (
+        'Result layout prepared for {0}: mode={1}; main={2}; words={3}; grammar={4}; virtual={5}; selection={6}.' -f
+        $Id, $layout.Mode, $layout.Main, $layout.Words, $layout.Grammar, $virtualBounds, $SelectionBounds
+    )
+    return $form
+}
+
+function Update-ResultBubble {
+    param(
+        [string]$Id,
+        $Result
+    )
+
+    $form = $script:ResultWindows[$Id]
+    if ($null -eq $form -or $form.IsDisposed) {
+        if ($script:ResultPending.ContainsKey($Id)) {
+            $script:ResultPending.Remove($Id)
+        }
+        return
+    }
+
+    $state = $form.Tag
+    $ok = Get-ObjectProperty -InputObject $Result -Name 'ok'
+    if ($ok -eq $true) {
+        $view = Get-ResultViewContent -Result $Result
+        $palette = Get-CardPalette
+        $warningText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'warning') -MaximumLength 2000
+        $wordWarning = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'wordWarning') -MaximumLength 2000
+        $meaningWarning = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'meaningWarning') -MaximumLength 2000
+        $isTruncated = (Get-ObjectProperty -InputObject $Result -Name 'truncated') -eq $true
+        $isPartial = (Get-ObjectProperty -InputObject $Result -Name 'partial') -eq $true
+        $state.DictionaryLookupReady = $false
+        $state.LookupTimer.Stop()
+        $state.LastHoverWord = ''
+        $state.LastSelectionKey = ''
+        $state.PendingHoverWord = ''
+        $state.PendingSelectionText = ''
+        $state.WordLookup = $view.WordLookup
+        $state.WordEntries = @($view.WordEntries)
+        Set-ResultWordSources -ResultState $state -Entries $state.WordEntries
+        $state.WordCard = $null
+        Close-ResultSideCards -ResultState $state
+
+        $state.Body.ForeColor = $palette.Text
+        $state.Body.Text = if ([string]::IsNullOrWhiteSpace($warningText)) {
+            $view.MainText
+        } else {
+            $view.MainText + [Environment]::NewLine + [Environment]::NewLine + '提示：' + $warningText
+        }
+        $state.WordRichText = [string]$view.WordsText
+        $state.MeaningRichText = [string]$view.GrammarText
+        if (-not [string]::IsNullOrWhiteSpace($view.WordsText)) {
+            $withoutSourceLabels = ConvertTo-WordCardText -Entries @($state.WordEntries) -OmitSourceLabels
+            if (-not [string]::IsNullOrWhiteSpace($withoutSourceLabels)) {
+                $state.WordRichText = $withoutSourceLabels
+            }
+            $state.WordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $state.WordRichText `
+                -Scale ([Math]::Max(0.8, [Math]::Min(1.6, [int]$state.FontScale / 100.0)))
+        } elseif (-not [string]::IsNullOrWhiteSpace($wordWarning)) {
+            $state.WordBody.Text = '没有生成可显示的词义。' + [Environment]::NewLine + [Environment]::NewLine + $wordWarning
+        } elseif ($isPartial) {
+            $state.WordBody.Text = '词义还在整理中…'
+        } elseif ($isTruncated) {
+            $state.WordBody.Text = '内容较长，未生成完整单词释义。可缩短选区，或在提示词管理里要求更简洁的回复。'
+        } else {
+            $state.WordBody.Text = '词典和模型都没有返回可显示的词义。可重新框选更完整的词语。'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($view.GrammarText)) {
+            $state.MeaningBody.Rtf = ConvertTo-SideCardRtf -Kind grammar -BodyText $view.GrammarText `
+                -Scale ([Math]::Max(0.8, [Math]::Min(1.6, [int]$state.FontScale / 100.0)))
+        } elseif (-not [string]::IsNullOrWhiteSpace($meaningWarning)) {
+            $state.MeaningBody.Text = '没有生成可显示的意思拆解。' + [Environment]::NewLine + [Environment]::NewLine + $meaningWarning
+        } elseif ($isPartial) {
+            $state.MeaningBody.Text = '意思拆解还在整理中…'
+        } elseif ($isTruncated) {
+            $state.MeaningBody.Text = '内容较长，未生成完整意思拆解。可缩短选区，或在提示词管理里要求更简洁的回复。'
+        } else {
+            $state.MeaningBody.Text = '没有生成可显示的意思拆解。可以重新框选或更换识图模型。'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($view.OriginalText)) {
+            $state.OriginalBody.Text = $view.OriginalText
+            $state.OriginalBody.SelectionStart = 0
+            $state.OriginalBody.SelectionLength = 0
+            $state.OriginalBody.ScrollToCaret()
+            Set-ResultOriginalExpanded -State $state -Expanded $true
+        } else {
+            $state.OriginalBody.Text = ''
+            Set-ResultOriginalExpanded -State $state -Expanded $false
+        }
+        $state.Body.SelectionStart = 0
+        $state.Body.SelectionLength = 0
+        $state.Body.ScrollToCaret()
+        $state.SourceTypeBadge.Text = $view.SourceTypeLabel
+        $state.SourceTypeBadge.ForeColor = $palette.Primary
+        $state.SourceTypeBadge.BackColor = $palette.Header
+        $state.SourceTypeBadge.FillColor = $palette.PrimarySoft
+        $state.SourceTypeBadge.FitToText()
+        $state.ClipboardText = if ([string]::IsNullOrWhiteSpace($warningText)) {
+            $view.ReportText
+        } else {
+            $view.ReportText + [Environment]::NewLine + [Environment]::NewLine + '提示：' + $warningText
+        }
+        $state.ResultReady = $true
+
+        $model = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $Result -Name 'model') -MaximumLength 500
+        if (-not [string]::IsNullOrWhiteSpace($model)) {
+            $state.Model.Text = 'Model: {0}' -f $model
+        } else {
+            $state.Model.Text = ''
+        }
+        if ($isTruncated) {
+            $state.Status.ForeColor = $palette.Warning
+            $state.Status.Text = '已保留译文 · 详细分析达到输出上限'
+        } elseif ($isPartial) {
+            $state.Status.ForeColor = $palette.Success
+            $state.Status.Text = '译文已生成 · 正在补充词义与意思拆解…'
+        } elseif ($view.Mode -eq 'empty') {
+            $state.Status.ForeColor = $palette.TextMuted
+            $state.Status.Text = '未识别到文字 · 请重新框选'
+        } elseif (-not [string]::IsNullOrWhiteSpace($wordWarning) -or
+            -not [string]::IsNullOrWhiteSpace($meaningWarning)) {
+            $state.Status.ForeColor = $palette.Warning
+            $state.Status.Text = '翻译完成 · 部分分析未生成'
+        } elseif ($view.Mode -eq 'structured') {
+            $state.Status.ForeColor = $palette.Success
+            $state.Status.Text = '翻译完成'
+        } else {
+            $state.Status.ForeColor = $palette.Success
+            $state.Status.Text = '已显示文本结果'
+        }
+
+        Apply-ResultInteractionSettings -ResultState $state
+        $state.DictionaryLookupReady =
+            (-not [string]::IsNullOrWhiteSpace($view.OriginalText)) -and
+            ($view.WordEntryCount -gt 0)
+        if ($null -ne $form -and -not $form.IsDisposed) {
+            Set-ResultWindowTopMost -Form $form
+            $form.Activate()
+        }
+        if ($view.Mode -eq 'empty') {
+            Set-ResultPane -ResultState $state -Kind 'translation'
+        }
+        $state.Copy.Enabled = -not [string]::IsNullOrWhiteSpace([string]$state.ClipboardText)
+        Write-Log -Message (
+            'Result panes populated for {0}: mode={1}; layout={2}; words={3}; meanings={4}; original={5}; active={6}.' -f
+            $Id, $view.Mode, $state.Layout.Mode, $view.WordEntryCount, $view.GrammarEntryCount,
+            (-not [string]::IsNullOrWhiteSpace($view.OriginalText)), $state.ActivePane
+        )
+        Write-Log -Message "Result bubble updated for $Id."
+    } else {
+        $palette = Get-CardPalette
+        $state.DictionaryLookupReady = $false
+        $state.LookupTimer.Stop()
+        $state.PendingHoverWord = ''
+        $state.PendingSelectionText = ''
+        $state.WordCard = $null
+        Close-ResultSideCards -ResultState $state
+        $errorText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'error')
+        if ([string]::IsNullOrWhiteSpace($errorText)) {
+            $errorText = 'The host did not provide an error message.'
+        }
+        $display = '分析失败。' + [Environment]::NewLine + [Environment]::NewLine + $errorText.Trim()
+        $state.WordRichText = ''
+        $state.MeaningRichText = ''
+        $state.WordBody.Text = '没有可用的单词释义。'
+        $state.MeaningBody.Text = '没有可用的意思拆解。'
+        Set-ResultWordSources -ResultState $state -Entries @()
+        $state.Body.ForeColor = $palette.Text
+        $state.Body.Text = $display
+        $state.Body.SelectionStart = 0
+        $state.Body.SelectionLength = 0
+        $state.Body.ScrollToCaret()
+        Set-ResultPane -ResultState $state -Kind 'translation'
+        if ([string]::IsNullOrWhiteSpace([string]$state.OriginalBody.Text)) {
+            Set-ResultOriginalExpanded -State $state -Expanded $false
+        }
+        $state.SourceTypeBadge.Text = '错误'
+        $state.SourceTypeBadge.ForeColor = $palette.Error
+        $state.SourceTypeBadge.BackColor = $palette.Header
+        $state.SourceTypeBadge.FillColor = [System.Drawing.Color]::FromArgb(254, 242, 242)
+        $state.SourceTypeBadge.FitToText()
+        $state.Status.Text = '分析失败'
+        $state.Status.ForeColor = $palette.Error
+        $state.Model.Text = ''
+        $state.ClipboardText = $display
+        $state.Copy.Enabled = $true
+        $state.ResultReady = $true
+        Apply-ResultInteractionSettings -ResultState $state
+        Write-Log -Level WARN -Message ('Result bubble reported an error for {0}: {1}' -f $Id, $errorText)
+    }
+}
+
+function Poll-PendingResults {
+    $ids = @($script:ResultPending.Keys)
+    foreach ($id in $ids) {
+        $pending = $script:ResultPending[$id]
+        if ($null -eq $pending) {
+            continue
+        }
+
+        $signature = Get-FileSignature -Path $pending.ResultPath
+        if ($null -eq $signature -or $signature -eq $pending.ResultSignature) {
+            continue
+        }
+
+        try {
+            $result = Read-Utf8JsonFile -Path $pending.ResultPath
+            $pending.ResultSignature = $signature
+            $script:ResultErrorSignatures.Remove($id) | Out-Null
+            Update-ResultBubble -Id $id -Result $result
+        } catch {
+            $lastErrorSignature = $script:ResultErrorSignatures[$id]
+            if ($lastErrorSignature -ne $signature) {
+                Write-Log -Level WARN -Message "Unable to read result file $($pending.ResultPath)." -Exception $_.Exception
+                $script:ResultErrorSignatures[$id] = $signature
+            }
+        }
+    }
+}
+
+function Update-HotkeyConfig {
+    $signature = Get-FileSignature -Path $script:ConfigPath
+    if ($null -eq $signature -or $signature -eq $script:ConfigSignature) {
+        return
+    }
+
+    try {
+        $config = Read-Utf8JsonFile -Path $script:ConfigPath
+    } catch {
+        Write-Log -Level WARN -Message 'Unable to parse helper-config.json yet.' -Exception $_.Exception
+        return
+    }
+
+    $configHotkey = Get-ObjectProperty -InputObject $config -Name 'hotkey'
+    if (-not [string]::IsNullOrWhiteSpace([string]$configHotkey)) {
+        Apply-HotkeyText -Text ([string]$configHotkey) | Out-Null
+    }
+
+    $showBubbleValue = Get-ObjectProperty -InputObject $config -Name 'showBubble'
+    if ($showBubbleValue -is [bool]) {
+        $script:ShowBubble = [bool]$showBubbleValue
+    }
+    $hoverLookupValue = Get-ObjectProperty -InputObject $config -Name 'hoverLookup'
+    if ($hoverLookupValue -is [bool]) {
+        $script:HoverLookupEnabled = [bool]$hoverLookupValue
+    }
+    $selectionLookupValue = Get-ObjectProperty -InputObject $config -Name 'selectionLookup'
+    if ($selectionLookupValue -is [bool]) {
+        $script:SelectionLookupEnabled = [bool]$selectionLookupValue
+    }
+    $fontScaleValue = Get-ObjectProperty -InputObject $config -Name 'fontScale'
+    if ($fontScaleValue -is [int] -or $fontScaleValue -is [long]) {
+        $fontScale = [Math]::Min(160, [Math]::Max(80, [int]$fontScaleValue))
+        if ($fontScale -ne $script:ResultFontScale) {
+            $script:ResultFontScale = $fontScale
+        }
+    }
+    foreach ($resultForm in @($script:ResultWindows.Values)) {
+        if ($null -ne $resultForm -and -not $resultForm.IsDisposed) {
+            $resultState = $resultForm.Tag
+            if ($null -ne $resultState) {
+                $resultState.HoverLookupEnabled = [bool]$script:HoverLookupEnabled
+                $resultState.SelectionLookupEnabled = [bool]$script:SelectionLookupEnabled
+                $resultState.FontScale = [int]$script:ResultFontScale
+                Apply-ResultInteractionSettings -ResultState $resultState
+            }
+        }
+    }
+
+    $script:ConfigSignature = $signature
+}
+
+function Update-ControlFile {
+    if (-not [System.IO.File]::Exists($script:ControlPath)) {
+        return
+    }
+
+    try {
+        $control = Consume-Utf8JsonFile -Path $script:ControlPath
+    } catch {
+        Write-Log -Level WARN -Message 'Unable to consume helper-control.json.' -Exception $_.Exception
+        return
+    }
+    if ($null -eq $control) {
+        return
+    }
+
+    $action = [string](Get-ObjectProperty -InputObject $control -Name 'action')
+    if ([string]::IsNullOrWhiteSpace($action)) {
+        $action = [string](Get-ObjectProperty -InputObject $control -Name 'type')
+    }
+    if ([string]::IsNullOrWhiteSpace($action)) {
+        $action = [string](Get-ObjectProperty -InputObject $control -Name 'command')
+    }
+
+    if ($action -eq 'exit' -or $action -eq 'stop' -or $action -eq 'quit') {
+        Write-Log -Message 'Consumed helper-control.json exit command.'
+        Request-Shutdown -Reason 'helper-control.json requested exit'
+        return
+    }
+
+    if ($action -eq 'hotkey' -or $action -eq 'set-hotkey' -or -not [string]::IsNullOrWhiteSpace([string](Get-ObjectProperty -InputObject $control -Name 'hotkey'))) {
+        $controlHotkey = [string](Get-ObjectProperty -InputObject $control -Name 'hotkey')
+        if (-not [string]::IsNullOrWhiteSpace($controlHotkey)) {
+            Apply-HotkeyText -Text $controlHotkey | Out-Null
+        }
+        Write-Log -Message 'Consumed helper-control.json hotkey command.'
+    }
+}
+
+function Process-ExitSentinels {
+    $sentinelNames = @('helper-exit', 'exit.control', 'exit')
+    $detectedNames = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $sentinelNames) {
+        $path = Join-Path $script:StateDir $name
+        if (-not [System.IO.File]::Exists($path)) {
+            continue
+        }
+
+        [void]$detectedNames.Add($name)
+        try {
+            [System.IO.File]::Delete($path)
+            Write-Log -Message "Consumed exit sentinel $name."
+        } catch {
+            Write-Log -Level WARN -Message "Could not delete exit sentinel $name." -Exception $_.Exception
+        }
+    }
+    if ($detectedNames.Count -gt 0) {
+        Request-Shutdown -Reason ('Exit sentinel detected: {0}' -f ($detectedNames -join ', '))
+    }
+}
+
+function Process-CaptureRequest {
+    if ($null -ne $script:SelectionForm -and -not $script:SelectionForm.IsDisposed) {
+        return
+    }
+
+    $signature = Get-FileSignature -Path $script:CaptureRequestPath
+    if ($null -eq $signature -or $signature -eq $script:CaptureRequestSignature) {
+        return
+    }
+
+    try {
+        $request = Read-Utf8JsonFile -Path $script:CaptureRequestPath
+    } catch {
+        Write-Log -Level WARN -Message 'Unable to parse capture-request.json yet.' -Exception $_.Exception
+        return
+    }
+
+    $requestedId = [string](Get-ObjectProperty -InputObject $request -Name 'id')
+    if (-not (Test-CaptureId -Id $requestedId)) {
+        Write-Log -Level ERROR -Message "capture-request.json contains an invalid id: '$requestedId'."
+        $script:CaptureRequestSignature = $signature
+        return
+    }
+
+    $script:CaptureRequestSignature = $signature
+    try {
+        [System.IO.File]::Delete($script:CaptureRequestPath)
+    } catch {
+        Write-Log -Level WARN -Message 'Could not consume capture-request.json.' -Exception $_.Exception
+    }
+
+    Write-Log -Message "Host requested a screenshot with id $requestedId."
+    Show-SelectionOverlay -RequestedId $requestedId | Out-Null
+}
+
+function Invoke-Housekeeping {
+    if ($script:ShuttingDown) {
+        return
+    }
+
+    Update-HotkeyConfig
+    Update-ControlFile
+    if ($script:ShuttingDown) {
+        return
+    }
+    Process-ExitSentinels
+    if ($script:ShuttingDown) {
+        return
+    }
+    Process-CaptureRequest
+    Poll-PendingResults
+}
+
+function Request-Shutdown {
+    param([string]$Reason)
+
+    if ($script:ShuttingDown) {
+        return
+    }
+    $script:ShuttingDown = $true
+    Write-Log -Message "Shutting down: $Reason"
+
+    try {
+        Close-SelectionOverlay
+        Close-AllResultBubbles
+
+        if ($null -ne $script:HousekeepingTimer) {
+            $script:HousekeepingTimer.Stop()
+            $script:HousekeepingTimer.Dispose()
+            $script:HousekeepingTimer = $null
+        }
+        if ($null -ne $script:HotkeyWindow) {
+            try {
+                $script:HotkeyWindow.UnregisterHotKey()
+            } catch {
+                Write-Log -Level WARN -Message 'Failed to unregister the global hotkey.' -Exception $_.Exception
+            }
+            $script:HotkeyRegistered = $false
+        }
+    } finally {
+        if ($null -ne $script:ApplicationContext) {
+            [System.Windows.Forms.Application]::ExitThread()
+        }
+    }
+}
+
+Write-Log -Message "Starting Windows screenshot helper with state directory $script:StateDir."
+Write-Log -Message ('Windows PowerShell version: {0}' -f $PSVersionTable.PSVersion)
+
+try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    if (-not ('DshCapture.NativeMethods' -as [type])) {
+        $nativeReferences = @(
+            [System.Windows.Forms.Form].Assembly.Location,
+            [System.Drawing.Bitmap].Assembly.Location
+        )
+        Add-Type -ReferencedAssemblies $nativeReferences -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace DshCapture
+{
+    public static class NativeMethods
+    {
+        private const int SM_XVIRTUALSCREEN = 76;
+        private const int SM_YVIRTUALSCREEN = 77;
+        private const int SM_CXVIRTUALSCREEN = 78;
+        private const int SM_CYVIRTUALSCREEN = 79;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr window);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(
+            IntPtr window,
+            IntPtr insertAfter,
+            int x,
+            int y,
+            int width,
+            int height,
+            uint flags
+        );
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowScrollBar(IntPtr window, int bar, bool show);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetCapture(IntPtr window);
+
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr window, int id, int modifiers, int virtualKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr window, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("shcore.dll", SetLastError = true)]
+        public static extern int SetProcessDpiAwareness(int awareness);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetProcessDPIAware();
+
+        public static Rectangle GetVirtualScreenBounds()
+        {
+            int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            return new Rectangle(x, y, width, height);
+        }
+    }
+
+    public sealed class CaptureSelectionEventArgs : EventArgs
+    {
+        public Rectangle Rectangle { get; private set; }
+
+        public CaptureSelectionEventArgs(Rectangle rectangle)
+        {
+            Rectangle = rectangle;
+        }
+    }
+
+    public sealed class CaptureOverlayForm : Form
+    {
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_MOUSEMOVE = 0x0200;
+        private const int WM_RBUTTONUP = 0x0205;
+        private const int VK_ESCAPE = 0x1B;
+
+        private readonly Bitmap background;
+        private Point startPoint;
+        private Point currentPoint;
+        private bool selecting;
+        private bool terminalEventQueued;
+
+        public event EventHandler<CaptureSelectionEventArgs> SelectionCompleted;
+        public event EventHandler SelectionCancelled;
+
+        public Rectangle Selection { get; private set; }
+        public Bitmap Background { get { return background; } }
+
+        public CaptureOverlayForm(Bitmap backgroundBitmap, Rectangle bounds)
+        {
+            if (backgroundBitmap == null)
+            {
+                throw new ArgumentNullException("backgroundBitmap");
+            }
+
+            background = backgroundBitmap;
+            Text = "DSH 截图翻译";
+            AccessibleName = "DSH 截图翻译选区";
+            AccessibleDescription = "拖动鼠标框选要翻译的区域，右键或 Escape 取消。";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = bounds;
+            TopMost = true;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            AutoScaleMode = AutoScaleMode.None;
+            Cursor = Cursors.Cross;
+            BackColor = Color.Black;
+            Selection = Rectangle.Empty;
+
+            DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint,
+                true
+            );
+            UpdateStyles();
+        }
+
+        private Point ClampPoint(Point point)
+        {
+            int x = Math.Max(0, Math.Min(background.Width, point.X));
+            int y = Math.Max(0, Math.Min(background.Height, point.Y));
+            return new Point(x, y);
+        }
+
+        private static Point PointFromLParam(IntPtr lParam)
+        {
+            long raw = lParam.ToInt64();
+            int x = unchecked((short)(raw & 0xFFFF));
+            int y = unchecked((short)((raw >> 16) & 0xFFFF));
+            return new Point(x, y);
+        }
+
+        private void UpdateSelection(Point point)
+        {
+            currentPoint = ClampPoint(point);
+            int left = Math.Min(startPoint.X, currentPoint.X);
+            int top = Math.Min(startPoint.Y, currentPoint.Y);
+            int right = Math.Max(startPoint.X, currentPoint.X);
+            int bottom = Math.Max(startPoint.Y, currentPoint.Y);
+            Selection = Rectangle.FromLTRB(left, top, right, bottom);
+            Invalidate();
+        }
+
+        private void QueueCancelled()
+        {
+            if (terminalEventQueued)
+            {
+                return;
+            }
+            terminalEventQueued = true;
+            selecting = false;
+            NativeMethods.ReleaseCapture();
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    EventHandler handler = SelectionCancelled;
+                    if (handler != null)
+                    {
+                        handler(this, EventArgs.Empty);
+                    }
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                // The window is already closing.
+            }
+        }
+
+        private void QueueCompleted(Rectangle rectangle)
+        {
+            if (terminalEventQueued)
+            {
+                return;
+            }
+            terminalEventQueued = true;
+            selecting = false;
+            NativeMethods.ReleaseCapture();
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    EventHandler<CaptureSelectionEventArgs> handler = SelectionCompleted;
+                    if (handler != null)
+                    {
+                        handler(this, new CaptureSelectionEventArgs(rectangle));
+                    }
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                // The window is already closing.
+            }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WM_LBUTTONDOWN && !terminalEventQueued)
+            {
+                startPoint = ClampPoint(PointFromLParam(message.LParam));
+                currentPoint = startPoint;
+                Selection = Rectangle.Empty;
+                selecting = true;
+                NativeMethods.SetCapture(Handle);
+                Invalidate();
+                message.Result = IntPtr.Zero;
+                return;
+            }
+
+            if (message.Msg == WM_MOUSEMOVE && selecting)
+            {
+                UpdateSelection(PointFromLParam(message.LParam));
+                message.Result = IntPtr.Zero;
+                return;
+            }
+
+            if (message.Msg == WM_LBUTTONUP && selecting)
+            {
+                UpdateSelection(PointFromLParam(message.LParam));
+                Rectangle rectangle = Selection;
+                selecting = false;
+                if (rectangle.Width < 3 || rectangle.Height < 3)
+                {
+                    QueueCancelled();
+                }
+                else
+                {
+                    QueueCompleted(rectangle);
+                }
+                message.Result = IntPtr.Zero;
+                return;
+            }
+
+            if (message.Msg == WM_RBUTTONUP)
+            {
+                QueueCancelled();
+                message.Result = IntPtr.Zero;
+                return;
+            }
+
+            if (message.Msg == WM_KEYDOWN && message.WParam.ToInt32() == VK_ESCAPE)
+            {
+                QueueCancelled();
+                message.Result = IntPtr.Zero;
+                return;
+            }
+
+            base.WndProc(ref message);
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            Graphics graphics = eventArgs.Graphics;
+            graphics.DrawImageUnscaled(background, 0, 0);
+
+            using (SolidBrush mask = new SolidBrush(Color.FromArgb(125, 0, 0, 0)))
+            {
+                graphics.FillRectangle(mask, new Rectangle(0, 0, background.Width, background.Height));
+            }
+
+            if (Selection.Width > 0 && Selection.Height > 0)
+            {
+                graphics.DrawImage(background, Selection, Selection, GraphicsUnit.Pixel);
+                using (Pen pen = new Pen(Color.DodgerBlue, 2))
+                {
+                    graphics.DrawRectangle(
+                        pen,
+                        Selection.Left,
+                        Selection.Top,
+                        Math.Max(0, Selection.Width - 1),
+                        Math.Max(0, Selection.Height - 1)
+                    );
+                }
+
+                using (Font font = new Font("Segoe UI", 9, FontStyle.Bold))
+                using (SolidBrush badge = new SolidBrush(Color.FromArgb(215, 20, 87, 155)))
+                using (SolidBrush textBrush = new SolidBrush(Color.White))
+                {
+                    string label = Selection.Width.ToString() + " x " + Selection.Height.ToString();
+                    SizeF size = graphics.MeasureString(label, font);
+                    int badgeX = Selection.Left;
+                    int badgeY = Selection.Top - (int)Math.Ceiling(size.Height) - 5;
+                    if (badgeY < 0)
+                    {
+                        badgeY = Selection.Top + 5;
+                    }
+                    int badgeWidth = (int)Math.Ceiling(size.Width) + 10;
+                    int badgeHeight = (int)Math.Ceiling(size.Height) + 4;
+                    int radius = Math.Max(5, badgeHeight / 2);
+                    using (GraphicsPath badgePath = new GraphicsPath())
+                    {
+                        float diameter = radius * 2.0f;
+                        badgePath.AddArc(badgeX, badgeY, diameter, diameter, 180.0f, 90.0f);
+                        badgePath.AddArc(badgeX + badgeWidth - diameter, badgeY, diameter, diameter, 270.0f, 90.0f);
+                        badgePath.AddArc(
+                            badgeX + badgeWidth - diameter,
+                            badgeY + badgeHeight - diameter,
+                            diameter,
+                            diameter,
+                            0.0f,
+                            90.0f
+                        );
+                        badgePath.AddArc(
+                            badgeX,
+                            badgeY + badgeHeight - diameter,
+                            diameter,
+                            diameter,
+                            90.0f,
+                            90.0f
+                        );
+                        badgePath.CloseFigure();
+                        graphics.FillPath(badge, badgePath);
+                    }
+                    graphics.DrawString(label, font, textBrush, badgeX + 5, badgeY + 2);
+                }
+            }
+            else
+            {
+                using (Font font = new Font("Segoe UI", 11, FontStyle.Bold))
+                using (SolidBrush brush = new SolidBrush(Color.White))
+                {
+                    string hint = "拖动框选要翻译的区域 · 右键或 Esc 取消";
+                    SizeF size = graphics.MeasureString(hint, font);
+                    float hintX = (background.Width - size.Width) / 2.0f;
+                    float hintY = Math.Max(28.0f, (background.Height / 2.0f) - size.Height - 20.0f);
+                    graphics.DrawString(hint, font, brush, hintX, hintY);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && background != null)
+            {
+                background.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public sealed class ResultBubbleForm : Form
+    {
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_NCHITTEST = 0x0084;
+        private const int VK_ESCAPE = 0x1B;
+        private const int CS_DROPSHADOW = 0x00020000;
+        private const int HTCLIENT = 1;
+        private const int HTLEFT = 10;
+        private const int HTRIGHT = 11;
+        private const int HTTOP = 12;
+        private const int HTTOPLEFT = 13;
+        private const int HTTOPRIGHT = 14;
+        private const int HTBOTTOM = 15;
+        private const int HTBOTTOMLEFT = 16;
+        private const int HTBOTTOMRIGHT = 17;
+        private const int ResizeBorderWidth = 7;
+        private const float CornerRadius = 10.0f;
+        private Color cardBorderColor = Color.FromArgb(220, 229, 240);
+
+        public ResultBubbleForm()
+        {
+            BackColor = Color.White;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+
+        public Color CardBorderColor
+        {
+            get { return cardBorderColor; }
+            set { cardBorderColor = value; Invalidate(); }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams parameters = base.CreateParams;
+                parameters.ClassStyle |= CS_DROPSHADOW;
+                return parameters;
+            }
+        }
+
+        private static GraphicsPath CreateRoundedPath(RectangleF rectangle, float radius)
+        {
+            float diameter = radius * 2.0f;
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0.0f, 90.0f);
+            path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90.0f, 90.0f);
+            path.CloseFigure();
+            return path;
+        }
+
+        private void ApplyRoundedRegion()
+        {
+            if (IsDisposed || Width <= 0 || Height <= 0) return;
+            using (GraphicsPath path = CreateRoundedPath(new RectangleF(0.0f, 0.0f, Width, Height), CornerRadius))
+            {
+                Region previous = Region;
+                Region = new Region(path);
+                if (previous != null) previous.Dispose();
+            }
+        }
+
+        private int GetResizeHitTest(IntPtr lParam)
+        {
+            long rawPoint = lParam.ToInt64();
+            int screenX = unchecked((short)(rawPoint & 0xFFFF));
+            int screenY = unchecked((short)((rawPoint >> 16) & 0xFFFF));
+            Point clientPoint = PointToClient(new Point(screenX, screenY));
+            int width = ClientSize.Width;
+            int height = ClientSize.Height;
+
+            bool onLeft = clientPoint.X >= 0 && clientPoint.X < ResizeBorderWidth;
+            bool onRight = clientPoint.X < width && clientPoint.X >= width - ResizeBorderWidth;
+            bool onTop = clientPoint.Y >= 0 && clientPoint.Y < ResizeBorderWidth;
+            bool onBottom = clientPoint.Y < height && clientPoint.Y >= height - ResizeBorderWidth;
+
+            if (onTop && onLeft) return HTTOPLEFT;
+            if (onTop && onRight) return HTTOPRIGHT;
+            if (onBottom && onLeft) return HTBOTTOMLEFT;
+            if (onBottom && onRight) return HTBOTTOMRIGHT;
+            if (onLeft) return HTLEFT;
+            if (onRight) return HTRIGHT;
+            if (onTop) return HTTOP;
+            if (onBottom) return HTBOTTOM;
+            return HTCLIENT;
+        }
+
+        protected override void OnResize(EventArgs eventArgs)
+        {
+            base.OnResize(eventArgs);
+            ApplyRoundedRegion();
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            base.OnPaint(eventArgs);
+            eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF bounds = new RectangleF(0.75f, 0.75f, Width - 1.5f, Height - 1.5f);
+            using (GraphicsPath path = CreateRoundedPath(bounds, CornerRadius - 0.75f))
+            using (Pen border = new Pen(cardBorderColor, 1.0f))
+            {
+                eventArgs.Graphics.DrawPath(border, path);
+            }
+
+            using (Pen grip = new Pen(Color.FromArgb(160, cardBorderColor), 1.0f))
+            {
+                for (int offset = 2; offset <= 6; offset += 2)
+                {
+                    eventArgs.Graphics.DrawLine(
+                        grip,
+                        Width - offset - 1,
+                        Height - 2,
+                        Width - 2,
+                        Height - offset - 1
+                    );
+                }
+            }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal)
+            {
+                int resizeHit = GetResizeHitTest(message.LParam);
+                if (resizeHit != HTCLIENT)
+                {
+                    message.Result = new IntPtr(resizeHit);
+                    return;
+                }
+            }
+
+            if (message.Msg == WM_KEYDOWN && message.WParam.ToInt32() == VK_ESCAPE)
+            {
+                message.Result = IntPtr.Zero;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate { Close(); });
+                }
+                catch (InvalidOperationException)
+                {
+                    // The window is already closing or its handle is unavailable.
+                }
+                return;
+            }
+            base.WndProc(ref message);
+        }
+    }
+
+    public class ResultRoundedPanel : Panel
+    {
+        private Color fillColor = Color.White;
+        private Color borderColor = Color.FromArgb(220, 229, 240);
+        private int cornerRadius = 12;
+
+        public Color FillColor
+        {
+            get { return fillColor; }
+            set { fillColor = value; Invalidate(); }
+        }
+
+        public Color BorderColor
+        {
+            get { return borderColor; }
+            set { borderColor = value; Invalidate(); }
+        }
+
+        public int CornerRadius
+        {
+            get { return cornerRadius; }
+            set { cornerRadius = Math.Max(0, value); ApplyRegion(); Invalidate(); }
+        }
+
+        public ResultRoundedPanel()
+        {
+            SetStyle(
+                ControlStyles.UserPaint |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true
+            );
+        }
+
+        private static GraphicsPath CreateRoundedPath(RectangleF rectangle, float radius)
+        {
+            float diameter = Math.Max(0.5f, radius * 2.0f);
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0.0f, 90.0f);
+            path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90.0f, 90.0f);
+            path.CloseFigure();
+            return path;
+        }
+
+        private void ApplyRegion()
+        {
+            if (Width <= 0 || Height <= 0) return;
+            using (GraphicsPath path = CreateRoundedPath(
+                new RectangleF(0.0f, 0.0f, Width, Height),
+                CornerRadius
+            ))
+            {
+                Region previous = Region;
+                Region = new Region(path);
+                if (previous != null) previous.Dispose();
+            }
+        }
+
+        protected override void OnResize(EventArgs eventArgs)
+        {
+            ApplyRegion();
+            base.OnResize(eventArgs);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs eventArgs)
+        {
+            eventArgs.Graphics.Clear(Parent != null ? Parent.BackColor : BackColor);
+            eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF bounds = new RectangleF(0.0f, 0.0f, Width, Height);
+            using (GraphicsPath path = CreateRoundedPath(bounds, CornerRadius))
+            using (SolidBrush fill = new SolidBrush(FillColor))
+            {
+                eventArgs.Graphics.FillPath(fill, path);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            base.OnPaint(eventArgs);
+            eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF bounds = new RectangleF(0.5f, 0.5f, Width - 1.0f, Height - 1.0f);
+            using (GraphicsPath path = CreateRoundedPath(bounds, CornerRadius))
+            using (Pen border = new Pen(BorderColor, 1.0f))
+            {
+                eventArgs.Graphics.DrawPath(border, path);
+            }
+        }
+    }
+
+    public class ResultPillButton : Button
+    {
+        protected bool hovered;
+        protected bool pressed;
+
+        public int CornerRadius { get; set; }
+        public Color FillColor { get; set; }
+        public Color HoverFillColor { get; set; }
+        public Color PressedFillColor { get; set; }
+        public Color OutlineColor { get; set; }
+        public Color CaptionColor { get; set; }
+        public bool ShowFocusRing { get; set; }
+
+        public ResultPillButton()
+        {
+            SetStyle(
+                ControlStyles.UserPaint |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true
+            );
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            CornerRadius = 9;
+            FillColor = Color.White;
+            HoverFillColor = Color.FromArgb(243, 246, 250);
+            PressedFillColor = Color.FromArgb(232, 238, 246);
+            OutlineColor = Color.Transparent;
+            CaptionColor = Color.FromArgb(78, 89, 104);
+            ShowFocusRing = true;
+            UseVisualStyleBackColor = false;
+            TabStop = true;
+        }
+
+        protected static GraphicsPath CreateRoundedPath(RectangleF rectangle, float radius)
+        {
+            float diameter = Math.Max(0.5f, radius * 2.0f);
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0.0f, 90.0f);
+            path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90.0f, 90.0f);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnMouseEnter(EventArgs eventArgs)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(eventArgs);
+        }
+
+        protected override void OnMouseLeave(EventArgs eventArgs)
+        {
+            hovered = false;
+            pressed = false;
+            Invalidate();
+            base.OnMouseLeave(eventArgs);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs eventArgs)
+        {
+            if (eventArgs.Button == MouseButtons.Left) pressed = true;
+            Invalidate();
+            base.OnMouseDown(eventArgs);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs eventArgs)
+        {
+            pressed = false;
+            Invalidate();
+            base.OnMouseUp(eventArgs);
+        }
+
+        protected void PaintPillSurface(Graphics graphics)
+        {
+            graphics.Clear(BackColor);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+
+            float inset = OutlineColor.A > 0 ? 0.75f : 0.0f;
+            RectangleF bounds = new RectangleF(
+                inset,
+                inset,
+                Math.Max(1.0f, Width - (inset * 2.0f)),
+                Math.Max(1.0f, Height - (inset * 2.0f))
+            );
+            Color fill = Enabled
+                ? (pressed ? PressedFillColor : (hovered ? HoverFillColor : FillColor))
+                : Color.FromArgb(238, 241, 245);
+            using (GraphicsPath path = CreateRoundedPath(bounds, CornerRadius))
+            using (SolidBrush fillBrush = new SolidBrush(fill))
+            {
+                graphics.FillPath(fillBrush, path);
+                if (OutlineColor.A > 0)
+                {
+                    using (Pen outline = new Pen(OutlineColor, 1.0f))
+                    {
+                        graphics.DrawPath(outline, path);
+                    }
+                }
+                else if (Focused && Enabled && ShowFocusRing)
+                {
+                    using (Pen focus = new Pen(Color.FromArgb(115, CaptionColor), 1.0f))
+                    {
+                        graphics.DrawPath(focus, path);
+                    }
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            Graphics graphics = eventArgs.Graphics;
+            PaintPillSurface(graphics);
+
+            Color textColor = Enabled ? CaptionColor : Color.FromArgb(160, 169, 181);
+            TextRenderer.DrawText(
+                graphics,
+                Text,
+                Font,
+                ClientRectangle,
+                textColor,
+                TextFormatFlags.HorizontalCenter |
+                TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine |
+                TextFormatFlags.NoPadding
+            );
+        }
+    }
+
+    public class ResultIconButton : ResultPillButton
+    {
+        public string IconKind { get; set; }
+
+        public ResultIconButton()
+        {
+            IconKind = "close";
+            ShowFocusRing = false;
+            AccessibleRole = AccessibleRole.PushButton;
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            Graphics graphics = eventArgs.Graphics;
+            PaintPillSurface(graphics);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+
+            Color iconColor = Enabled ? CaptionColor : Color.FromArgb(160, 169, 181);
+            float centerX = Width / 2.0f;
+            float centerY = Height / 2.0f;
+            using (Pen iconPen = new Pen(iconColor, 1.9f))
+            {
+                iconPen.StartCap = LineCap.Round;
+                iconPen.EndCap = LineCap.Round;
+
+                if (string.Equals(IconKind, "gear", StringComparison.OrdinalIgnoreCase))
+                {
+                    float ringRadius = Math.Min(Width, Height) * 0.23f;
+                    float toothInner = ringRadius * 1.12f;
+                    float toothOuter = ringRadius * 1.55f;
+                    for (int index = 0; index < 8; index++)
+                    {
+                        double angle = (Math.PI / 4.0) * index;
+                        float innerX = centerX + (float)(Math.Cos(angle) * toothInner);
+                        float innerY = centerY + (float)(Math.Sin(angle) * toothInner);
+                        float outerX = centerX + (float)(Math.Cos(angle) * toothOuter);
+                        float outerY = centerY + (float)(Math.Sin(angle) * toothOuter);
+                        graphics.DrawLine(iconPen, innerX, innerY, outerX, outerY);
+                    }
+                    graphics.DrawEllipse(
+                        iconPen,
+                        centerX - ringRadius,
+                        centerY - ringRadius,
+                        ringRadius * 2.0f,
+                        ringRadius * 2.0f
+                    );
+                    float hubRadius = ringRadius * 0.38f;
+                    graphics.DrawEllipse(
+                        iconPen,
+                        centerX - hubRadius,
+                        centerY - hubRadius,
+                        hubRadius * 2.0f,
+                        hubRadius * 2.0f
+                    );
+                }
+                else
+                {
+                    float crossRadius = Math.Min(Width, Height) * 0.20f;
+                    graphics.DrawLine(
+                        iconPen,
+                        centerX - crossRadius,
+                        centerY - crossRadius,
+                        centerX + crossRadius,
+                        centerY + crossRadius
+                    );
+                    graphics.DrawLine(
+                        iconPen,
+                        centerX + crossRadius,
+                        centerY - crossRadius,
+                        centerX - crossRadius,
+                        centerY + crossRadius
+                    );
+                }
+            }
+        }
+    }
+
+    public class ResultPillTag : Control
+    {
+        private Color fillColor = Color.FromArgb(35, 112, 232);
+
+        public ResultPillTag()
+        {
+            SetStyle(
+                ControlStyles.UserPaint |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true
+            );
+            Font = new Font("Segoe UI Semibold", 8.5f, FontStyle.Regular);
+            ForeColor = Color.White;
+            BackColor = Color.White;
+            Height = 24;
+            Margin = new Padding(4, 0, 0, 0);
+            AccessibleRole = AccessibleRole.StaticText;
+        }
+
+        public Color FillColor
+        {
+            get { return fillColor; }
+            set { fillColor = value; Invalidate(); }
+        }
+
+        public void FitToText()
+        {
+            Size textSize = TextRenderer.MeasureText(
+                Text,
+                Font,
+                new Size(4096, 4096),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding
+            );
+            Width = Math.Max(42, textSize.Width + 22);
+            Height = Math.Max(24, textSize.Height + 8);
+        }
+
+        private static GraphicsPath CreateRoundedPath(RectangleF rectangle, float radius)
+        {
+            float diameter = Math.Max(0.5f, radius * 2.0f);
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270.0f, 90.0f);
+            path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0.0f, 90.0f);
+            path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90.0f, 90.0f);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnTextChanged(EventArgs eventArgs)
+        {
+            FitToText();
+            base.OnTextChanged(eventArgs);
+        }
+
+        protected override void OnFontChanged(EventArgs eventArgs)
+        {
+            FitToText();
+            base.OnFontChanged(eventArgs);
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            Graphics graphics = eventArgs.Graphics;
+            graphics.Clear(BackColor);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF bounds = new RectangleF(0.0f, 0.0f, Width, Height);
+            using (GraphicsPath path = CreateRoundedPath(bounds, Height / 2.0f))
+            using (SolidBrush fill = new SolidBrush(FillColor))
+            {
+                graphics.FillPath(fill, path);
+            }
+            TextRenderer.DrawText(
+                graphics,
+                Text,
+                Font,
+                ClientRectangle,
+                ForeColor,
+                TextFormatFlags.HorizontalCenter |
+                TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine |
+                TextFormatFlags.NoPadding
+            );
+        }
+    }
+
+    public class ResultToggleSwitch : Control
+    {
+        private bool checkedValue;
+        private bool hovered;
+
+        public Color TrackOnColor { get; set; }
+        public Color TrackOffColor { get; set; }
+
+        public event EventHandler CheckedChanged;
+
+        public bool Checked
+        {
+            get { return checkedValue; }
+            set
+            {
+                if (checkedValue == value) return;
+                checkedValue = value;
+                Invalidate();
+                OnCheckedChanged(EventArgs.Empty);
+            }
+        }
+
+        public ResultToggleSwitch()
+        {
+            SetStyle(
+                ControlStyles.UserPaint |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer,
+                true
+            );
+            TrackOnColor = Color.FromArgb(52, 199, 89);
+            TrackOffColor = Color.FromArgb(196, 201, 209);
+            Size = new Size(44, 24);
+            TabStop = true;
+            Cursor = Cursors.Hand;
+            AccessibleRole = AccessibleRole.CheckButton;
+        }
+
+        protected virtual void OnCheckedChanged(EventArgs eventArgs)
+        {
+            EventHandler handler = CheckedChanged;
+            if (handler != null) handler(this, eventArgs);
+        }
+
+        protected override void OnClick(EventArgs eventArgs)
+        {
+            base.OnClick(eventArgs);
+            if (Enabled) Checked = !Checked;
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x00F5 && Enabled)
+            {
+                Checked = !Checked;
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs eventArgs)
+        {
+            if (eventArgs.KeyCode == Keys.Space || eventArgs.KeyCode == Keys.Enter)
+            {
+                eventArgs.Handled = true;
+                eventArgs.SuppressKeyPress = true;
+                Checked = !Checked;
+                return;
+            }
+            base.OnKeyDown(eventArgs);
+        }
+
+        protected override void OnMouseEnter(EventArgs eventArgs)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(eventArgs);
+        }
+
+        protected override void OnMouseLeave(EventArgs eventArgs)
+        {
+            hovered = false;
+            Invalidate();
+            base.OnMouseLeave(eventArgs);
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle track = new Rectangle(1, 3, Width - 2, Height - 6);
+            Color trackColor = Enabled
+                ? (Checked ? TrackOnColor : TrackOffColor)
+                : Color.FromArgb(210, 214, 220);
+            using (GraphicsPath path = CreateRoundedPath(track, track.Height / 2.0f))
+            using (SolidBrush trackBrush = new SolidBrush(trackColor))
+            {
+                eventArgs.Graphics.FillPath(trackBrush, path);
+                if (hovered && Enabled)
+                {
+                    using (Pen hoverPen = new Pen(Color.FromArgb(70, Color.Black), 1.0f))
+                    {
+                        eventArgs.Graphics.DrawPath(hoverPen, path);
+                    }
+                }
+            }
+            int diameter = Math.Max(14, track.Height - 4);
+            int knobX = Checked ? Width - diameter - 3 : 3;
+            Rectangle knob = new Rectangle(knobX, (Height - diameter) / 2, diameter, diameter);
+            using (SolidBrush knobBrush = new SolidBrush(Color.White))
+            {
+                eventArgs.Graphics.FillEllipse(knobBrush, knob);
+            }
+        }
+
+        private static GraphicsPath CreateRoundedPath(Rectangle bounds, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float diameter = radius * 2.0f;
+            RectangleF arc = new RectangleF(bounds.X, bounds.Y, diameter, diameter);
+            path.AddArc(arc, 180, 90);
+            arc.X = bounds.Right - diameter;
+            path.AddArc(arc, 270, 90);
+            arc.Y = bounds.Bottom - diameter;
+            path.AddArc(arc, 0, 90);
+            arc.X = bounds.Left;
+            path.AddArc(arc, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    public sealed class HotkeyWindow : NativeWindow, IDisposable
+    {
+        private const int WM_HOTKEY = 0x0312;
+        private const int HotkeyId = 1;
+        private bool registered;
+
+        public event EventHandler HotkeyPressed;
+
+        public HotkeyWindow()
+        {
+            CreateParams parameters = new CreateParams();
+            parameters.Caption = "DshScreenshotCaptureHotkey";
+            parameters.Parent = new IntPtr(-3);
+            CreateHandle(parameters);
+        }
+
+        public bool TryRegisterHotKey(int modifiers, int virtualKey)
+        {
+            UnregisterHotKey();
+            registered = NativeMethods.RegisterHotKey(Handle, HotkeyId, modifiers, virtualKey);
+            return registered;
+        }
+
+        public void UnregisterHotKey()
+        {
+            if (registered)
+            {
+                NativeMethods.UnregisterHotKey(Handle, HotkeyId);
+                registered = false;
+            }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WM_HOTKEY && message.WParam.ToInt64() == HotkeyId)
+            {
+                EventHandler handler = HotkeyPressed;
+                if (handler != null)
+                {
+                    handler(this, EventArgs.Empty);
+                }
+            }
+            base.WndProc(ref message);
+        }
+
+        public void Dispose()
+        {
+            UnregisterHotKey();
+            if (Handle != IntPtr.Zero)
+            {
+                DestroyHandle();
+            }
+        }
+    }
+}
+'@
+    }
+} catch {
+    Write-Log -Level ERROR -Message 'Unable to initialize WinForms and native helpers.' -Exception $_.Exception
+    Write-ProtocolEvent -Payload ([ordered]@{ type = 'exit' })
+    $script:ExitEmitted = $true
+    exit 1
+}
+
+try {
+    # Must be set before any WinForms control is created.
+    [System.Windows.Forms.Application]::SetUnhandledExceptionMode(
+        [System.Windows.Forms.UnhandledExceptionMode]::CatchException
+    )
+} catch {
+    Write-Log -Level WARN -Message 'Unable to enable caught UI exception mode.' -Exception $_.Exception
+}
+
+$dpiMode = 'unknown'
+try {
+    if ([DshCapture.NativeMethods]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))) {
+        $dpiMode = 'PerMonitorV2'
+    }
+} catch {
+    Write-Log -Level DEBUG -Message 'SetProcessDpiAwarenessContext is unavailable.' -Exception $_.Exception
+}
+if ($dpiMode -eq 'unknown') {
+    try {
+        $hr = [DshCapture.NativeMethods]::SetProcessDpiAwareness(2)
+        if ($hr -eq 0) {
+            $dpiMode = 'PerMonitor'
+        }
+    } catch {
+        Write-Log -Level DEBUG -Message 'Shared DPI awareness API is unavailable.' -Exception $_.Exception
+    }
+}
+if ($dpiMode -eq 'unknown') {
+    try {
+        if ([DshCapture.NativeMethods]::SetProcessDPIAware()) {
+            $dpiMode = 'SystemAware'
+        }
+    } catch {
+        Write-Log -Level DEBUG -Message 'SetProcessDPIAware is unavailable.' -Exception $_.Exception
+    }
+}
+Write-Log -Message "Requested DPI awareness: $dpiMode."
+
+try {
+    $initialConfig = $null
+    if ([System.IO.File]::Exists($script:ConfigPath)) {
+        $script:ConfigSignature = Get-FileSignature -Path $script:ConfigPath
+        try {
+            $initialConfig = Read-Utf8JsonFile -Path $script:ConfigPath
+        } catch {
+            Write-Log -Level WARN -Message 'Initial helper-config.json could not be read; using the command-line hotkey.' -Exception $_.Exception
+            $script:ConfigSignature = $null
+        }
+    }
+
+    if ($null -ne $initialConfig) {
+        $configuredHotkey = [string](Get-ObjectProperty -InputObject $initialConfig -Name 'hotkey')
+        if (-not [string]::IsNullOrWhiteSpace($configuredHotkey)) {
+            $Hotkey = $configuredHotkey
+        }
+        $configuredShowBubble = Get-ObjectProperty -InputObject $initialConfig -Name 'showBubble'
+        if ($configuredShowBubble -is [bool]) {
+            $script:ShowBubble = [bool]$configuredShowBubble
+        }
+        $configuredHoverLookup = Get-ObjectProperty -InputObject $initialConfig -Name 'hoverLookup'
+        if ($configuredHoverLookup -is [bool]) {
+            $script:HoverLookupEnabled = [bool]$configuredHoverLookup
+        }
+        $configuredSelectionLookup = Get-ObjectProperty -InputObject $initialConfig -Name 'selectionLookup'
+        if ($configuredSelectionLookup -is [bool]) {
+            $script:SelectionLookupEnabled = [bool]$configuredSelectionLookup
+        }
+        $configuredFontScale = Get-ObjectProperty -InputObject $initialConfig -Name 'fontScale'
+        if ($configuredFontScale -is [int] -or $configuredFontScale -is [long]) {
+            $script:ResultFontScale = [Math]::Min(160, [Math]::Max(80, [int]$configuredFontScale))
+        }
+    }
+
+    $script:HotkeyWindow = New-Object DshCapture.HotkeyWindow
+    if (-not (Apply-HotkeyText -Text $Hotkey -Initial)) {
+        if ($Hotkey -ne 'Ctrl+Alt+D') {
+            Write-Log -Level WARN -Message "Falling back to Ctrl+Alt+D after $Hotkey failed."
+            if (-not (Apply-HotkeyText -Text 'Ctrl+Alt+D' -Initial)) {
+                throw 'Unable to register either the configured hotkey or Ctrl+Alt+D.'
+            }
+        } else {
+            throw 'Unable to register the default hotkey Ctrl+Alt+D.'
+        }
+    }
+
+    $script:HotkeyWindow.add_HotkeyPressed({
+        if ($script:ShuttingDown) {
+            return
+        }
+        if ($null -ne $script:SelectionForm -and -not $script:SelectionForm.IsDisposed) {
+            Write-Log -Level DEBUG -Message 'Ignoring hotkey because a selection is already active.'
+            return
+        }
+
+        try {
+            Show-SelectionOverlay | Out-Null
+        } catch {
+            Write-Log -Level ERROR -Message 'Hotkey handler failed to open the screenshot overlay.' -Exception $_.Exception
+        }
+    })
+
+    $script:ApplicationContext = [System.Windows.Forms.ApplicationContext]::new()
+    $script:HousekeepingTimer = [System.Windows.Forms.Timer]::new()
+    $script:HousekeepingTimer.Interval = 350
+    $script:HousekeepingTimer.add_Tick({
+        try {
+            Invoke-Housekeeping
+        } catch {
+            Write-Log -Level ERROR -Message 'Housekeeping failed.' -Exception $_.Exception
+        }
+    })
+    $script:HousekeepingTimer.Start()
+
+    Write-Log -Message "Ready. Active hotkey is $script:ActiveHotkey."
+    Write-ProtocolEvent -Payload ([ordered]@{
+        type   = 'ready'
+        hotkey = $script:ActiveHotkey
+    })
+
+    # Keep a malformed UI callback from opening the generic Windows Forms
+    # unhandled-exception dialog over the user's screen. The helper logs the
+    # fault and remains available for the next capture.
+    [System.Windows.Forms.Application]::add_ThreadException({
+        param($sender, $eventArgs)
+        Write-Log -Level ERROR -Message 'Unhandled UI callback error.' -Exception $eventArgs.Exception
+    })
+    [AppDomain]::CurrentDomain.add_UnhandledException({
+        param($sender, $eventArgs)
+        Write-Log -Level ERROR -Message 'Unhandled background error.' -Exception $eventArgs.ExceptionObject
+    })
+
+    [System.Windows.Forms.Application]::Run($script:ApplicationContext)
+} catch {
+    Write-Log -Level ERROR -Message 'Fatal screenshot helper error.' -Exception $_.Exception
+} finally {
+    $script:ShuttingDown = $true
+    try {
+        Close-SelectionOverlay
+        Close-AllResultBubbles
+        if ($null -ne $script:HousekeepingTimer) {
+            $script:HousekeepingTimer.Stop()
+            $script:HousekeepingTimer.Dispose()
+            $script:HousekeepingTimer = $null
+        }
+        if ($null -ne $script:HotkeyWindow) {
+            try {
+                $script:HotkeyWindow.UnregisterHotKey()
+                $script:HotkeyWindow.Dispose()
+            } catch {
+                Write-Log -Level WARN -Message 'Hotkey cleanup failed.' -Exception $_.Exception
+            }
+            $script:HotkeyWindow = $null
+        }
+        if ($null -ne $script:ApplicationContext) {
+            $script:ApplicationContext.Dispose()
+            $script:ApplicationContext = $null
+        }
+    } catch {
+        Write-Log -Level WARN -Message 'Final cleanup failed.' -Exception $_.Exception
+    }
+
+    if (-not $script:ExitEmitted) {
+        Write-ProtocolEvent -Payload ([ordered]@{ type = 'exit' })
+        $script:ExitEmitted = $true
+    }
+    Write-Log -Message 'Screenshot helper stopped.'
+}

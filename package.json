@@ -1,0 +1,60 @@
+{
+  "name": "dsh-screenshot-translator",
+  "version": "1.0.0",
+  "description": "A multilingual DSH screenshot translator with selectable text, local dictionaries, detailed meaning breakdowns, and a persistent Windows capture helper.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "icon": "icon.svg",
+  "author": "Rem114",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "screenshot",
+    "translation",
+    "ocr",
+    "yomitan",
+    "ecdict",
+    "japanese",
+    "chinese"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rem114/dsh-screenshot-translator.git"
+  },
+  "homepage": "https://github.com/Rem114/dsh-screenshot-translator",
+  "bugs": {
+    "url": "https://github.com/Rem114/dsh-screenshot-translator/issues"
+  },
+  "files": [
+    "lib",
+    "data/dictionaries/ecdict.csv",
+    "data/dictionaries/README.md",
+    "locale",
+    "docs",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "license": "MIT"
+}

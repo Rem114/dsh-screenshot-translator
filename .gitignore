@@ -1,0 +1,17 @@
+node_modules/
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+credentials*
+secrets*
+data/dictionaries/*.sqlite3
+data/dictionaries/*.sqlite3-*
+data/dictionaries/*.zip
+data/dictionaries/*.db
+data/dictionaries/*.csv
+!data/dictionaries/ecdict.csv
+!data/dictionaries/README.md
+coverage/
+dist/

@@ -1,0 +1,274 @@
+# Windows screenshot helper test notes
+
+`lib/screenshot-capture.ps1` is a Windows PowerShell 5.1 WinForms helper for DSH.
+It owns a global hotkey, captures the physical virtual desktop before its overlay
+appears, saves a selected PNG, emits line-delimited JSON on stdout, and optionally
+shows a translation card beside the selection. It has no external runtime
+dependencies.
+
+## Runtime contract
+
+Launch it with Windows PowerShell 5.1 and keep the process alive:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -NonInteractive -STA `
+  -ExecutionPolicy Bypass `
+  -File ".\lib\screenshot-capture.ps1" `
+  -StateDir "$env:TEMP\dsh-screenshot-translator-state"
+```
+
+The default and fallback hotkey is `Ctrl+Alt+D`. `helper-config.json` overrides it:
+
+```json
+{
+  "hotkey": "Ctrl+Alt+D",
+  "showBubble": true,
+  "hoverLookup": true,
+  "selectionLookup": true,
+  "fontScale": 110
+}
+```
+
+The helper polls the config and re-registers a changed `hotkey` without restarting.
+It also applies lookup-mode and font-scale changes to open result windows. The
+result-window gear emits `{"type":"lookup-settings",...}` so the host can persist
+changes back into `settings.json` and `helper-config.json`.
+Every successful runtime re-registration also emits a `hotkey` event. A startup
+fallback is reported by `ready.hotkey`. Diagnostics are written only to
+`helper.log`; stdout contains only these event objects, one per line:
+
+```json
+{"type":"ready","hotkey":"Ctrl+Alt+D"}
+{"type":"hotkey","hotkey":"Ctrl+Alt+Shift+F11"}
+{"type":"capture","id":"20261130-160000-000-abcd1234","path":"C:\\state\\capture-20261130-160000-000-abcd1234.png","width":420,"height":260}
+{"type":"exit"}
+```
+
+A cancelled selection emits no `capture` event.
+
+## Host requests and structured results
+
+For `POST /capture`, the host can atomically create:
+
+```text
+<StateDir>\capture-request.json
+{"id":"stable-unique-request-id"}
+```
+
+The helper consumes the request file, opens the selection overlay, and uses the
+requested id in the `capture` event. The host can then atomically write:
+
+```text
+<StateDir>\result-<id>.json
+```
+
+A structured success result has this shape:
+
+```json
+{
+  "ok": true,
+  "model": "vision-model",
+  "markdown": "complete user-facing report",
+  "structured": {
+    "sourceLanguage": "en",
+    "sourceType": "word | sentence | paragraph | mixed",
+    "recognizedText": "source text",
+    "translationZh": "Faithful, natural Chinese translation",
+    "translationEn": "Simpler English rewrite; empty for Japanese and other non-English sources",
+    "explanation": "One coherent Chinese paragraph covering meaning, context, tone, reference, usage, and likely misunderstandings",
+    "words": [
+      {
+        "word": "jumps",
+        "dictionaryForm": "jump",
+        "phonetic": "dʒʌmps",
+        "partOfSpeech": "verb",
+        "meaningsZh": ["跳；跃"],
+        "modelMeaningsZh": ["此处表示越过"],
+        "definitionEn": "springs into the air or over an obstacle",
+        "dictionarySource": "Imported dictionary title and attribution"
+      }
+    ],
+    "grammar": [],
+    "collocations": [],
+    "pitfalls": [],
+    "markdown": "complete user-facing report"
+  }
+}
+```
+
+The host prompt asks the model to segment every independently understandable word
+or phrase in the recognized text, up to 60 entries. `word` keeps the source surface
+form and `dictionaryForm` supplies the lemma or Japanese dictionary form. The host
+uses that dictionary form to query imported Yomitan dictionaries before falling back
+to the model meaning. No-space Japanese, Chinese, and Korean entries are accepted
+without the English-only whitespace check.
+
+An error result remains:
+
+```json
+{"ok":false,"error":"..."}
+```
+
+When structured content exists, the helper uses one unified result window. A
+selectable original-text box stays pinned at the top. The lower area uses three
+tabs that share one large content area: **译文**, **单词释义**, and **意思拆解**.
+The word tab groups each word header, reading or IPA, part of speech, dictionary
+source, numbered dictionary meanings, and a small model context supplement. The
+meaning tab renders one coherent Chinese explanation. Japanese and other
+non-English sources suppress `translationEn` and never show an English rewrite.
+Only English sources may show the optional comprehensible-English paragraph. A
+streamed partial result can show the translation first while the other tabs are
+still being generated. Completed requests with no usable word or meaning content
+show an explicit failure reason instead of remaining in a loading state. If no
+meaningful structured content exists, the helper shows `structured.markdown`, then
+root `markdown`, then root `text` in the translation tab. All source text is
+escaped before plain-text or RTF rendering.
+
+The top original-text control remains selectable. Hovering an English word uses
+its character index to look up the matching structured entry, updates the word
+tab, and switches to that tab automatically. Selecting a word or phrase takes
+precedence and performs the same lookup. Matching is case-insensitive and
+punctuation-normalized, with a small inflection fallback for older stored results.
+A missed lookup keeps the selection and shows a clear `未找到匹配词条` notice.
+
+The copy button uses the complete Markdown report when present and otherwise
+builds a plain-text report from all structured sections. Escape closes the unified
+window.
+
+## Result-window layout and visual treatment
+
+The unified result is one topmost WinForms window with one shared visual system.
+It uses white and `#F8FAFC` surfaces, a one-pixel `#DCE5F0` outline, rounded
+corners, a light system drop shadow, a small blue accent marker, and neutral icon
+buttons. No third-party visual assets are used.
+
+```text
+[original text, pinned at top]
+[译文] [单词释义] [意思拆解]
+[active tab content]
+[status]                   [复制全部]
+```
+
+The initial layout tries positions to the right, left, below, and above the
+selection, scores them to avoid covering the selection, and clamps the window to
+the virtual screen. The frameless window supports edge and corner resizing
+through `WM_NCHITTEST`. Rich-text controls hide system scrollbars so the result
+does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrolling
+continue to work. It remains one draggable window on both wide and narrow screens.
+There are no separate word or meaning forms to manage.
+
+## Control files
+
+- `helper-control.json` accepts `{"action":"exit"}` or
+  `{"action":"hotkey","hotkey":"Ctrl+Alt+D"}`. The helper atomically renames and
+  consumes the file before handling the command, so a subsequent launch does not
+  replay it.
+- An empty file named `helper-exit`, `exit.control`, or `exit` requests shutdown.
+  Every matching sentinel present at that poll is deleted before the process exits.
+- `helper-config.json` is the persistent hotkey and bubble setting used at startup.
+  The helper does not delete user configuration or unrelated state files.
+
+## Automatic smoke test
+
+Run the protocol, control-file, and restart test from Windows PowerShell 5.1:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\smoke.ps1
+```
+
+It parses the helper with the Windows PowerShell 5.1 parser, launches the real
+helper, and verifies:
+
+- `ready` and runtime `hotkey` events;
+- persistent config hotkey re-registration;
+- one-time `helper-control.json` hotkey consumption;
+- deletion of all three exit sentinel names;
+- one-time `helper-control.json` exit consumption;
+- two subsequent launches with no stale exit command or sentinel;
+- preservation of `helper-config.json`, `settings.json`, a marker user-state file,
+  and empty stderr during clean shutdown.
+
+To also exercise the real overlay and structured card UI:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi
+```
+
+Add `-WordPreviewPath <file.png>` to capture the active word tab, including the
+rounded dictionary-source tag, before the remaining interaction checks run.
+`-ResultFontScale 160` runs the same UI checks at the maximum supported size.
+`-SmallWindowPreviewPath <file.png>` also exercises the compact window size.
+
+`-ExerciseUi` briefly covers the desktop. It sends a synthetic drag to the real
+overlay, validates the PNG and capture event, writes a structured word-and-sentence
+result, and verifies through the actual child-window text that:
+
+- only one top-level result window is created;
+- `recognizedText` appears in the pinned original area at the top;
+- `translationZh` and the three tab labels appear in the same window;
+- `structured.words` reaches the word tab with reading, part of speech, a rounded
+  dictionary-source tag, dictionary meanings, and model context supplement;
+- `structured.explanation` reaches the meaning tab as one coherent paragraph;
+- an English result may show comprehensible English, while a Japanese result keeps
+  the meaning tab Chinese-only even if `translationEn` is present in the JSON;
+- a completed empty word request shows its failure reason instead of the
+  “词义还在整理中…” loading copy;
+- the original-text pane scrolls with the mouse wheel and its drag handle changes
+  the pane height;
+- long translation and word content remain reachable with hidden scrollbars;
+- the 36×36 gear and close buttons render on the same baseline with a fixed gap
+  and right margin;
+- the result gear panel toggles hover and selection lookup independently, shows
+  both modes can coexist, and emits persisted font-scale changes;
+- the result layout remains usable at 130% and 160% font sizes and at the compact
+  supported window size;
+- selecting text in the top original control updates the word tab, including a
+  clear unmatched-word notice and then a matched word entry;
+- switching tabs keeps the pinned original and does not open additional windows;
+- the unified window fits inside the virtual screen on wide and narrow inputs;
+- the layout function always returns one `single` rectangle;
+- Escape and the main close button close the unified window.
+
+The smoke does not judge colors, typography, final visual polish, clipboard
+contents, or drag feel through synthetic input. Those remain manual checks.
+
+## Manual acceptance checklist
+
+1. Start with `showBubble: true` and use an available hotkey. Select a small region
+   and confirm one unified result window appears beside it when space permits.
+2. Repeat near each screen edge and across a mixed-DPI multi-monitor layout. Confirm
+   the selected pixels in the PNG are undimmed and the window stays inside the
+   virtual screen.
+3. With a structured result, confirm the original text is pinned at the top and the
+   translation, word meanings, and meaning breakdown all open in the same window.
+4. Hover several words in the top original text and drag-select a word and a phrase.
+   Confirm the window automatically switches to **单词释义**, matched entries show
+   their own details, and an unmatched selection displays the explicit not-found
+   notice.
+5. With a markdown-only or text-only result, confirm the full fallback text appears
+   in **译文** and no stale word or meaning tabs remain.
+6. Drag the unified window. Confirm it stays on the virtual screen and that no
+   secondary window follows or jumps.
+7. Switch among **译文**, **单词释义**, and **意思拆解** several times. Confirm the
+   pinned original text remains available and scroll positions do not break.
+8. Press Escape or use the × button. Confirm the unified window closes.
+9. Confirm **复制全部** copies the complete Markdown report, or the complete
+   structured plain-text report when structured Markdown is absent. Paste into a
+   plain-text editor and compare all source, translation, word, meaning,
+   collocation, and understanding-reminder sections.
+10. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
+    Confirm the new helper emits `ready` and stays running. Repeat with each sentinel
+    name.
+11. Test loading, empty-result, and error-result states. Confirm status and model
+    text remain readable and the copy control never copies stale content.
+
+## Verification limits
+
+The automatic UI smoke is intended for a 150% scaling `2560x1600` virtual screen.
+It exercises real WinForms windows and reads their child-window text, but it does
+not provide a pixel-level visual approval or simulate reliable mixed-DPI dragging.
+A genuinely mixed-DPI negative-coordinate desktop, final card aesthetics, drag
+feel, copy behavior, and main-card Escape still require manual acceptance on the
+target machine.

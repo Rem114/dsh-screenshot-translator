@@ -1,0 +1,8 @@
+{
+  "meta": {
+    "title": "Screenshot translation",
+    "description": "Capture text with a DSH vision model and review the source, translation, local dictionary meanings, and a comprehensible-input explanation in one window. Supports Yomitan, ECDICT, custom hotkeys, prompts, hover and selection lookup, and adjustable text size."
+  },
+  "label": "Screenshot translation",
+  "desc": "Capture, translate, look up words, and explain meaning"
+}

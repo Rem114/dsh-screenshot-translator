@@ -1,0 +1,69 @@
+# DSH Screenshot Translator
+
+A standalone DeepSeekRuntime plugin for translating text from any Windows screen region. It uses the image-capable model already configured in DSH, keeps the recognized source text selectable, and presents translation, local dictionary meanings, and a natural-language explanation in one result window.
+
+![Word lookup result](docs/word-lookup.png)
+
+## Features
+
+- Global hotkey screenshot capture with a custom hotkey recorder.
+- One result window with pinned, selectable source text and three tabs: **译文**, **单词释义**, and **意思拆解**.
+- Vision OCR and translation through the DSH model catalog. No separate API key is stored by this plugin.
+- Language-aware local lookup for Yomitan and Yomitan-format dictionaries.
+- Built-in ECDICT English-to-Chinese dictionary, imported into SQLite on first use.
+- Japanese dictionary-form lookup and script-based language fallback.
+- Hover lookup and selection lookup controls that can work together.
+- Result font scaling from 80% to 160%, including 36×36 vector gear and close buttons.
+- Rounded iOS-style controls, resizable result window, hidden system scrollbars, and wheel or keyboard scrolling.
+- Editable personal prompt rules while preserving the fixed JSON schema and screenshot prompt-injection guard.
+- Recent translation history stored as text without retaining screenshots.
+
+## Requirements
+
+- DSH Desktop on Windows.
+- Windows PowerShell 5.1, which is included with Windows.
+- An image-capable model configured in DSH.
+- Node.js 24 or newer for dictionary indexing and the Host plugin.
+
+## Install from this repository
+
+The package is a standard DSH bundle. Install it through **Settings → Plugins → Add plugin**, or install the package directory with the DSH plugin manager. Do not copy only `lib/client.js`. The bundle patch must also be installed.
+
+After installation, open **Settings → 截图翻译** to choose the hotkey and model. The default shortcut is `Alt+Z`.
+
+## Local dictionaries
+
+The repository ships ECDICT at `data/dictionaries/ecdict.csv`. On first start the plugin creates a local SQLite index and enables ECDICT automatically. The ECDICT license is included in [LICENSES/ECDICT-MIT.txt](LICENSES/ECDICT-MIT.txt).
+
+Additional Yomitan ZIP files and ECDICT CSV or SQLite files can be imported from the settings page. Imported source files and the unified index remain inside this plugin's `data/dictionaries` directory, so backing up the plugin directory also backs up the dictionaries.
+
+The proprietary Shogakukan Japanese-Chinese dictionary used during development is not distributed. Users may import such a dictionary only when they have permission from its publisher.
+
+## Data and privacy
+
+Runtime settings and recent text results are stored in:
+
+```text
+%USERPROFILE%\.dsh\screenshot-translator
+```
+
+Selected screenshots are temporarily stored in that directory and removed after analysis. Image content is sent only through DSH's configured attachment and LLM services to the model selected in this plugin. Dictionary lookup stays local.
+
+## Development
+
+```powershell
+node --test test/screenshot-translator/host.test.mjs test/screenshot-translator/dictionary.test.mjs
+node test/client-verify.mjs
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi
+```
+
+The native smoke test uses the real WinForms result window, a synthetic screen selection, 130% and 160% font layouts, long-content scrolling, the compact window size, and helper restart behavior.
+
+## Marketplace availability
+
+Publishing this repository does not automatically add it to the DSH plugin market. The DSH market reads curated index entries from `awesome-dsh-plugin`. Adding `market-index.json` from this repository as a custom Discover index makes it visible in that index immediately, while inclusion in the default community catalog requires a pull request to the curated registry.
+
+## License
+
+Plugin source is available under the [MIT License](LICENSE). Third-party material and exclusions are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

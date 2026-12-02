@@ -1,0 +1,9 @@
+- insert:
+    - id: dsh-screenshot-translator
+      name: dsh-screenshot-translator
+      config:
+        dataDir: "~/.dsh/screenshot-translator"
+        defaultHotkey: Alt+Z
+        autoImportDictionaries: true
+        bundledDictionaries:
+          - ecdict.csv

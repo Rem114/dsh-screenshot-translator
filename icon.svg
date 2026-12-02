@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <!-- Screenshot capture frame -->
+  <path d="M8 13V9C8 8.44772 8.44772 8 9 8H13M23 8H27C27.5523 8 28 8.44772 28 9V13M28 23V27C28 27.5523 27.5523 28 27 28H23M13 28H9C8.44772 28 8 27.5523 8 27V23"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+  <!-- Source and translated text surfaces -->
+  <rect x="12" y="13" width="12" height="8" rx="2" stroke="currentColor" stroke-width="1.6"/>
+  <rect x="18" y="18" width="8" height="6" rx="1.8" stroke="currentColor" stroke-width="1.6"/>
+  <path d="M14.5 16H21.5M21.5 16L19.7 14.2M21.5 16L19.7 17.8"
+        stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

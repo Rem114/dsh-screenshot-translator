@@ -62,7 +62,15 @@ The native smoke test uses the real WinForms result window, a synthetic screen s
 
 ## Marketplace availability
 
-Publishing this repository does not automatically add it to the DSH plugin market. The DSH market reads curated index entries from `awesome-dsh-plugin`. Adding `market-index.json` from this repository as a custom Discover index makes it visible in that index immediately, while inclusion in the default community catalog requires a pull request to the curated registry.
+Publishing this repository does not automatically add it to the default DSH plugin market. The community market reads its curated catalog from `awesome-dsh-plugin`, so inclusion there requires a pull request to that registry.
+
+The repository also provides a format-1 custom Discover index:
+
+```text
+https://raw.githubusercontent.com/Rem114/dsh-screenshot-translator/main/market-index.json
+```
+
+Add that URL under **Plugins → Discover → Index sources** to browse and install the plugin from this repository.
 
 ## License
 

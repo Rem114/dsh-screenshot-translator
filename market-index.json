@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "title": {
+    "en": "DSH Screenshot Translator",
+    "zh": "DSH 截图翻译"
+  },
+  "description": {
+    "en": "A community index for the standalone DSH screenshot translation plugin.",
+    "zh": "独立 DSH 截图翻译插件的社区索引。"
+  },
+  "metadata": {},
+  "plugins": [
+    {
+      "name": "dsh-screenshot-translator",
+      "title": {
+        "en": "Screenshot translation",
+        "zh": "截图翻译"
+      },
+      "description": {
+        "en": "Capture any screen region and review the source, translation, offline dictionary meanings, and a comprehensible-input explanation in one window.",
+        "zh": "截取屏幕上的单词、句子或段落，在同一个窗口中查看原文、译文、本地词典释义和可理解输入式意思拆解。"
+      },
+      "icon": "https://raw.githubusercontent.com/Rem114/dsh-screenshot-translator/main/icon.svg",
+      "author": "Rem114",
+      "homepage": "https://github.com/Rem114/dsh-screenshot-translator",
+      "repository": {
+        "url": "https://github.com/Rem114/dsh-screenshot-translator"
+      },
+      "metadata": {
+        "keywords": [
+          "dsh",
+          "dsh-plugin",
+          "screenshot",
+          "translation",
+          "ocr",
+          "yomitan",
+          "ecdict"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1796205081,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Rem114/dsh-screenshot-translator.git",
+            "commit": "10d5bd51ef288f40e2431a413d1c76b9713aca6a"
+          },
+          "engines": {}
+        }
+      ]
+    }
+  ]
+}

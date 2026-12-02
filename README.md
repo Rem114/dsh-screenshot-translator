@@ -19,6 +19,8 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 - Built-in ECDICT English-to-Chinese dictionary, imported into SQLite on first use.
 - Japanese dictionary-form lookup and script-based language fallback.
 - Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.
+- Dictionary words fall back into the result view when the model returns an empty word list, without a false partial-analysis warning.
+- A speech button that uses an installed offline Windows voice and prefers the dictionary reading for the current word.
 - Hover lookup and selection lookup controls that can work together.
 - Result font scaling from 80% to 160%, including 36×36 vector gear and close buttons.
 - Rounded iOS-style controls, resizable result window, hidden system scrollbars, and wheel or keyboard scrolling.

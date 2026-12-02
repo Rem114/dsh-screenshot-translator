@@ -184,6 +184,9 @@ public static class DshCaptureSmokeNative
     public static extern bool IsWindow(IntPtr window);
 
     [DllImport("user32.dll")]
+    private static extern bool IsWindowEnabled(IntPtr window);
+
+    [DllImport("user32.dll")]
     public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -273,6 +276,21 @@ public static class DshCaptureSmokeNative
             return true;
         }, IntPtr.Zero);
         return count;
+    }
+
+    public static bool IsDescendantEnabledByText(IntPtr parent, string text)
+    {
+        bool enabled = false;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            {
+                enabled = IsWindowEnabled(child);
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return enabled;
     }
 
     public static bool SelectDescendantText(IntPtr parent, string containingText, string selectionText)
@@ -844,6 +862,9 @@ try {
             throw 'Could not switch the unified result window to the word tab.'
         }
         Start-Sleep -Milliseconds 100
+        if (-not [DshCaptureSmokeNative]::IsDescendantEnabledByText($resultWindow, '朗读')) {
+            throw 'The offline speech button is not enabled for the available word.'
+        }
         $wordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
         if (-not $wordText.Contains('quick') -or -not $wordText.Contains('kwɪk') -or
             -not $wordText.Contains('敏捷的') -or -not $wordText.Contains('[adj.]') -or

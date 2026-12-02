@@ -252,6 +252,17 @@ test("Japanese lookup preserves single-character and complete inflected spans", 
     ),
     "the matched dictionary span should preserve the complete inflected form",
   );
+  const dictionaryFallback = translatorInternals.dictionaryFallbackWords(
+    [],
+    negativeLookup.words,
+  );
+  assert.equal(dictionaryFallback.length, negativeLookup.words.length);
+  assert.equal(dictionaryFallback.find((word) => word.word === "使わず")?.dictionaryForm, "使う");
+  assert.deepEqual(
+    translatorInternals.dictionaryFallbackWords([{ word: "模型词条" }], negativeLookup.words),
+    [{ word: "模型词条" }],
+    "model-provided words must remain the primary display source",
+  );
 
   const stemLookup = translatorInternals.buildJapaneseLookupData(
     "人知れず渡さねばならない",

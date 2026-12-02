@@ -613,6 +613,13 @@ function Apply-ResultFontScale {
             }
         }
     }
+    if ($null -ne $ResultState.SpeakButton -and -not $ResultState.SpeakButton.IsDisposed) {
+        $ResultState.SpeakButton.Font = [System.Drawing.Font]::new(
+            'Segoe UI Semibold',
+            [single](9 * $factor),
+            [System.Drawing.FontStyle]::Regular
+        )
+    }
     if ($null -ne $ResultState.Status) {
         $ResultState.Status.Font = [System.Drawing.Font]::new(
             'Segoe UI',
@@ -1866,6 +1873,67 @@ function Update-ResultSideCardContent {
     return $true
 }
 
+function Get-SpeechCulturePrefix {
+    param([string]$Language)
+
+    switch ($Language) {
+        'ja' { return 'ja' }
+        'zh' { return 'zh' }
+        'en' { return 'en' }
+        'ko' { return 'ko' }
+        'ru' { return 'ru' }
+        default { return '' }
+    }
+}
+
+function Speak-ResultPronunciation {
+    param([hashtable]$ResultState)
+
+    $speechText = ConvertTo-SafeSingleLineText -Value (
+        $ResultState.CurrentSpeechText
+    ) -MaximumLength 500
+    if ([string]::IsNullOrWhiteSpace($speechText)) { return $false }
+    $language = [string]$ResultState.SourceLanguage
+    $culturePrefix = Get-SpeechCulturePrefix -Language $language
+    if ([string]::IsNullOrWhiteSpace($culturePrefix)) { return $false }
+
+    try {
+        if ($null -eq $ResultState.SpeechSynthesizer) {
+            $ResultState.SpeechSynthesizer =
+                [System.Speech.Synthesis.SpeechSynthesizer]::new()
+            $ResultState.SpeechSynthesizer.SetOutputToDefaultAudioDevice()
+            $ResultState.SpeechSynthesizer.Rate = 0
+            $ResultState.SpeechSynthesizer.Volume = 100
+        }
+        $voice = @(
+            $ResultState.SpeechSynthesizer.GetInstalledVoices() |
+                Where-Object {
+                    $_.Enabled -and
+                    $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq $culturePrefix
+                } |
+                Select-Object -First 1
+        )
+        if ($voice.Count -eq 0 -or $null -eq $voice[0]) {
+            $ResultState.Status.ForeColor = (Get-CardPalette).Warning
+            $ResultState.Status.Text = '本机没有安装对应语言的朗读语音'
+            return $false
+        }
+        $voiceName = [string]$voice[0].VoiceInfo.Name
+        if ([string]$ResultState.SpeechVoiceName -ne $voiceName) {
+            $ResultState.SpeechSynthesizer.SelectVoice($voiceName)
+            $ResultState.SpeechVoiceName = $voiceName
+        }
+        $ResultState.SpeechSynthesizer.SpeakAsyncCancelAll()
+        $ResultState.SpeechSynthesizer.SpeakAsync($speechText)
+        return $true
+    } catch {
+        Write-Log -Level WARN -Message 'Speech synthesis failed.' -Exception $_.Exception
+        $ResultState.Status.ForeColor = (Get-CardPalette).Warning
+        $ResultState.Status.Text = '朗读失败：' + $_.Exception.Message
+        return $false
+    }
+}
+
 function Update-WordLookupCard {
     param(
         [hashtable]$ResultState,
@@ -1879,12 +1947,25 @@ function Update-WordLookupCard {
         $bodyText = ConvertTo-WordCardText -Entries @($entry) -OmitSourceLabels
         $summaryText = '单词释义 · {0}' -f $entry.Word
         $matched = $true
+        $ResultState.CurrentSpeechText = if (
+            [string]$ResultState.SourceLanguage -eq 'ja' -and
+            -not [string]::IsNullOrWhiteSpace([string]$entry.Phonetic)
+        ) {
+            [string]$entry.Phonetic
+        } else {
+            [string]$entry.Word
+        }
         Set-ResultWordSources -ResultState $ResultState -Entries @($entry)
     } else {
         $bodyText = @('◆ 未找到匹配词条', '', ('未在结构化词表中找到“{0}”。' -f $queryText), '', '可继续悬停或将鼠标拖过原文中的其他单词和短语。') -join [Environment]::NewLine
         $summaryText = '单词释义 · 未找到'
         $matched = $false
+        $ResultState.CurrentSpeechText = $queryText
         Set-ResultWordSources -ResultState $ResultState -Entries @()
+    }
+    if ($null -ne $ResultState.SpeakButton) {
+        $ResultState.SpeakButton.Enabled =
+            -not [string]::IsNullOrWhiteSpace([string]$ResultState.CurrentSpeechText)
     }
     $wordBody = $ResultState.WordBody
     if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
@@ -2968,6 +3049,40 @@ function Show-ResultBubble {
         $paneButtons[$tabDefinition.Kind] = $button
     }
 
+    $speakButton = [DshCapture.ResultIconButton]::new()
+    $speakButton.Name = 'ResultSpeakButton'
+    $speakButton.Text = '朗读'
+    $speakButton.AccessibleName = '朗读当前词语'
+    $speakButton.IconKind = 'speaker'
+    $speakButton.Width = 36
+    $speakButton.Height = 36
+    $speakButton.BackColor = $palette.Surface
+    $speakButton.FillColor = $palette.SurfaceMuted
+    $speakButton.HoverFillColor = $palette.Hover
+    $speakButton.PressedFillColor = $palette.Pressed
+    $speakButton.CaptionColor = $palette.Primary
+    $speakButton.CornerRadius = 10
+    $speakButton.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $speakButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
+        [System.Windows.Forms.AnchorStyles]::Right
+    $speakButton.Enabled = $false
+    $wordPanel.Controls.Add($speakButton)
+    $speakButton.BringToFront()
+    $positionSpeakButton = {
+        $top = if ($wordSourceLayout.Visible) {
+            $wordBodyText.Top + 3
+        } else {
+            3
+        }
+        $speakButton.Location = [System.Drawing.Point]::new(
+            [Math]::Max(3, $wordPanel.ClientSize.Width - $speakButton.Width - 6),
+            $top
+        )
+    }.GetNewClosure()
+    $wordPanel.Add_Resize({ & $positionSpeakButton }.GetNewClosure())
+    $wordSourceLayout.Add_VisibleChanged({ & $positionSpeakButton }.GetNewClosure())
+    & $positionSpeakButton
+
     $sideForms = New-Object System.Collections.Generic.List[System.Windows.Forms.Form]
     $state = @{
         Id                 = $Id
@@ -2997,6 +3112,10 @@ function Show-ResultBubble {
         Status             = $statusLabel
         Model              = $modelLabel
         Copy               = $copyButton
+        SpeakButton        = $speakButton
+        CurrentSpeechText  = ''
+        SpeechSynthesizer  = $null
+        SpeechVoiceName    = ''
         TabLayout          = $tabLayout
         TabRowStyle        = $tabRowStyle
         WordRichText       = ''
@@ -3038,6 +3157,15 @@ function Show-ResultBubble {
             Set-ResultPane -ResultState $state -Kind $paneKind
         }.GetNewClosure())
     }
+    $speakButton.Add_Click({
+        if ([string]::IsNullOrWhiteSpace([string]$state.CurrentSpeechText)) {
+            $selectedText = [string]$state.OriginalBody.SelectedText
+            if (-not [string]::IsNullOrWhiteSpace($selectedText)) {
+                $state.CurrentSpeechText = $selectedText
+            }
+        }
+        [void](Speak-ResultPronunciation -ResultState $state)
+    }.GetNewClosure())
     Set-ResultPane -ResultState $state -Kind 'translation'
     Apply-ResultInteractionSettings -ResultState $state
     $originalSplitterDrag = @{
@@ -3403,6 +3531,13 @@ function Show-ResultBubble {
     $form.Add_FormClosed({
         param($sender, $eventArgs)
         try {
+            if ($null -ne $state.SpeechSynthesizer) {
+                try {
+                    $state.SpeechSynthesizer.SpeakAsyncCancelAll()
+                } catch {}
+                $state.SpeechSynthesizer.Dispose()
+                $state.SpeechSynthesizer = $null
+            }
             if ($null -ne $state.LookupTimer) {
                 $state.LookupTimer.Stop()
                 $state.LookupTimer.Dispose()
@@ -3483,6 +3618,22 @@ function Update-ResultBubble {
         $state.WordEntries = @($view.WordEntries)
         $state.LookupSegments = @($view.LookupSegments)
         $state.SourceLanguage = [string]$view.SourceLanguage
+        $state.CurrentSpeechText = ''
+        if ($state.WordEntries.Count -gt 0) {
+            $firstWord = $state.WordEntries[0]
+            $state.CurrentSpeechText = if (
+                [string]$state.SourceLanguage -eq 'ja' -and
+                -not [string]::IsNullOrWhiteSpace([string]$firstWord.Phonetic)
+            ) {
+                [string]$firstWord.Phonetic
+            } else {
+                [string]$firstWord.Word
+            }
+        }
+        if ($null -ne $state.SpeakButton) {
+            $state.SpeakButton.Enabled =
+                -not [string]::IsNullOrWhiteSpace([string]$state.CurrentSpeechText)
+        }
         Set-ResultWordSources -ResultState $state -Entries $state.WordEntries
         $state.WordCard = $null
         Close-ResultSideCards -ResultState $state
@@ -3604,6 +3755,10 @@ function Update-ResultBubble {
         $state.PendingDoubleClickSegment = $null
         $state.LookupSegments = @()
         $state.SourceLanguage = 'unknown'
+        $state.CurrentSpeechText = ''
+        if ($null -ne $state.SpeakButton) {
+            $state.SpeakButton.Enabled = $false
+        }
         $state.WordCard = $null
         Close-ResultSideCards -ResultState $state
         $errorText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'error')
@@ -3873,6 +4028,7 @@ Write-Log -Message ('Windows PowerShell version: {0}' -f $PSVersionTable.PSVersi
 try {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Speech
 
     if (-not ('DshCapture.NativeMethods' -as [type])) {
         $nativeReferences = @(
@@ -4675,7 +4831,53 @@ namespace DshCapture
                 iconPen.StartCap = LineCap.Round;
                 iconPen.EndCap = LineCap.Round;
 
-                if (string.Equals(IconKind, "gear", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(IconKind, "speaker", StringComparison.OrdinalIgnoreCase))
+                {
+                    float size = Math.Min(Width, Height) * 0.42f;
+                    float left = centerX - size * 0.55f;
+                    float top = centerY - size * 0.30f;
+                    float boxWidth = size * 0.30f;
+                    float boxHeight = size * 0.60f;
+                    using (SolidBrush speakerBrush = new SolidBrush(iconColor))
+                    {
+                        graphics.FillRectangle(
+                            speakerBrush,
+                            left,
+                            top,
+                            boxWidth,
+                            boxHeight
+                        );
+                        graphics.FillPolygon(
+                            speakerBrush,
+                            new PointF[]
+                            {
+                                new PointF(left + boxWidth, centerY - size * 0.12f),
+                                new PointF(left + size * 0.58f, centerY - size * 0.48f),
+                                new PointF(left + size * 0.58f, centerY + size * 0.48f),
+                                new PointF(left + boxWidth, centerY + size * 0.12f)
+                            }
+                        );
+                    }
+                    graphics.DrawArc(
+                        iconPen,
+                        centerX - size * 0.12f,
+                        centerY - size * 0.40f,
+                        size * 0.56f,
+                        size * 0.80f,
+                        -52.0f,
+                        104.0f
+                    );
+                    graphics.DrawArc(
+                        iconPen,
+                        centerX + size * 0.04f,
+                        centerY - size * 0.64f,
+                        size * 0.82f,
+                        size * 1.28f,
+                        -45.0f,
+                        90.0f
+                    );
+                }
+                else if (string.Equals(IconKind, "gear", StringComparison.OrdinalIgnoreCase))
                 {
                     float ringRadius = Math.Min(Width, Height) * 0.23f;
                     float toothInner = ringRadius * 1.12f;

@@ -6,6 +6,9 @@
 - Resolve segmented Japanese surfaces through local Yomitan dictionary forms, including stems such as `使` → `使う`.
 - Prefer complete dictionary-backed inflections such as `使わず` and verb stems such as `渡さ` over shorter kana suffix entries.
 - Capture the native WinForms double-click message directly and correct the selection after the control finishes its word-selection handling.
+- Populate the word tab from local dictionary results when the model returns no word entries, avoiding a false partial-analysis warning.
+- Add offline speech playback through installed Windows voices, preferring Japanese dictionary readings.
+- Retry transient Windows sharing violations when atomically replacing result files.
 - Clear stale hover lookups when the pointer leaves the pinned source text.
 
 ## 2026-12-02 — v1.0.1

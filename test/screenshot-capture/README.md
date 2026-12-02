@@ -241,6 +241,8 @@ result, and verifies through the actual child-window text that:
   clear unmatched-word notice and then a matched word entry;
 - selecting the Japanese verb stem `渡さ` keeps a two-character range and matches
   the dictionary entry supplied in the structured lookup data;
+- the result toolbar includes an enabled offline speech button when a word is
+  available;
 - switching tabs keeps the pinned original and does not open additional windows;
 - the unified window fits inside the virtual screen on wide and narrow inputs;
 - the layout function always returns one `single` rectangle;

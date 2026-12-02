@@ -1,0 +1,84 @@
+<p align="right">
+  <a href="README.md"><kbd>English</kbd></a>
+  ·
+  <kbd>简体中文</kbd>
+</p>
+
+# DSH 截图翻译
+
+一个独立的 DeepSeekRuntime 截图翻译插件，可识别 Windows 屏幕任意区域中的文字。插件使用 DSH 已配置的识图模型，保留可选择的原文，并在同一个结果窗口中展示译文、本地词典释义和自然语言意思拆解。
+
+![单词释义结果](docs/word-lookup.png)
+
+## 功能
+
+- 使用可自定义的全局快捷键截取屏幕。
+- 单窗口顶部固定显示可选择的原文，下方使用“译文”“单词释义”“意思拆解”三个页签。
+- 通过 DSH 模型目录完成识图与翻译，插件不保存独立 API Key。
+- 按语种查询 Yomitan 及 Yomitan 格式的本地词典。
+- 内置 ECDICT 英汉词典，首次使用时自动导入 SQLite。
+- 支持日语辞书形查询，并在缺少语言信息时根据文字特征自动判断。
+- 悬停查词与划词查词可独立开启，也可同时使用。
+- 结果字号支持 80%–160%，齿轮与关闭按钮使用 36×36 矢量图标。
+- 原文区、设置浮层、页签、来源标签和主要按钮采用圆角设计。
+- 结果窗口可缩放，长内容支持隐藏滚动条下的鼠标滚轮和键盘阅读。
+- 可追加个人提示词规则，同时保留固定 JSON 结构和截图防注入规则。
+- 最近翻译只保存文字，不保留截图。
+
+## 系统要求
+
+- Windows 上的 DSH Desktop。
+- Windows PowerShell 5.1，Windows 已自带。
+- DSH 中已配置支持图像输入的模型。
+- Node.js 24 或更高版本，用于词典索引和 Host 插件。
+
+## 安装
+
+本项目是标准 DSH bundle，可通过“设置 → 插件 → 添加插件”安装，也可使用 DSH 插件管理器安装整个包目录。不要只复制 `lib/client.js`，还必须同时安装 bundle patch。
+
+安装后打开“设置 → 截图翻译”选择快捷键和识图模型。默认快捷键为 `Alt+Z`。
+
+## 本地词典
+
+仓库内置 ECDICT，文件位于 `data/dictionaries/ecdict.csv`。插件首次启动时会创建本地 SQLite 索引并自动启用 ECDICT。MIT 许可证位于 [LICENSES/ECDICT-MIT.txt](LICENSES/ECDICT-MIT.txt)。
+
+设置页还支持导入 Yomitan ZIP、ECDICT CSV 和 ECDICT SQLite。导入的原始文件和统一索引都会保存在本插件的 `data/dictionaries` 目录，备份插件目录即可一并备份词典。
+
+开发过程中使用的专有《小学館3日中》词典没有随项目分发。用户只有在获得出版方许可后，才应自行导入该词典。
+
+## 数据与隐私
+
+运行设置和最近文字结果保存在：
+
+```text
+%USERPROFILE%\.dsh\screenshot-translator
+```
+
+所选截图会暂时保存在该目录，并在分析结束后删除。图片只会通过 DSH 配置的附件服务和 LLM 服务发送给本插件中选择的模型。词典查询完全在本机完成。
+
+## 开发与测试
+
+```powershell
+node --test test/screenshot-translator/host.test.mjs test/screenshot-translator/dictionary.test.mjs
+node test/client-verify.mjs
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi
+```
+
+原生 UI 测试会使用真实的 WinForms 结果窗口，并覆盖 130% 与 160% 字号、长内容滚动、最小窗口、图标对齐和助手重启。
+
+## 插件市场
+
+直接公开 GitHub 仓库不会自动进入默认 DSH 插件市场。社区市场从 `awesome-dsh-plugin` 读取经过收录的项目，因此还需要向该仓库提交 PR。
+
+本项目也提供格式 1 的自定义 Discover 索引：
+
+```text
+https://raw.githubusercontent.com/Rem114/dsh-screenshot-translator/main/market-index.json
+```
+
+在“插件 → 发现 → 索引来源”中添加该地址后，就能从本仓库浏览并安装插件。
+
+## 许可证
+
+插件源码采用 [MIT License](LICENSE)。第三方材料与未包含内容记录在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

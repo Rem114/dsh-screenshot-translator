@@ -1,3 +1,9 @@
+<p align="right">
+  <kbd>English</kbd>
+  ·
+  <a href="README.zh.md"><kbd>简体中文</kbd></a>
+</p>
+
 # DSH Screenshot Translator
 
 A standalone DeepSeekRuntime plugin for translating text from any Windows screen region. It uses the image-capable model already configured in DSH, keeps the recognized source text selectable, and presents translation, local dictionary meanings, and a natural-language explanation in one result window.

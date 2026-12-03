@@ -132,6 +132,11 @@ async function createHarness(options = {}) {
         name: "Text basic",
         inputModalities: ["text"],
       },
+      {
+        id: "vision-lite",
+        name: "Vision Lite",
+        inputModalities: ["text", "image"],
+      },
     ],
     beta: [
       {
@@ -290,16 +295,19 @@ test("models aggregate every provider, mark unknown images, and save the image-c
     models.body.providers.map((entry) => entry.provider),
     ["alpha", "beta", "gamma", "broken"],
   );
-  assert.equal(models.body.models.length, 3);
+  assert.equal(models.body.models.length, 4);
   assert.equal(models.body.failures[0].provider, "broken");
 
   const text = models.body.models.find((entry) => entry.model === "text-basic");
   const vision = models.body.models.find((entry) => entry.model === "vision-pro");
+  const alternateVision = models.body.models.find((entry) => entry.model === "vision-lite");
   const unknown = models.body.models.find((entry) => entry.model === "mystery");
   assert.equal(text.image, false);
   assert.equal(text.imageCapability, "unsupported");
   assert.equal(vision.image, true);
   assert.equal(vision.imageCapability, "supported");
+  assert.equal(alternateVision.image, true);
+  assert.equal(alternateVision.imageCapability, "supported");
   assert.equal(unknown.image, null);
   assert.equal(unknown.imageCapability, "unknown");
   assert.equal(models.body.defaultSelection.provider, "beta");
@@ -588,11 +596,12 @@ test("Yomitan dictionaries import, persist their ZIP in the plugin data director
   assert.deepEqual(emptyAgain.body.items, []);
 });
 
-test("lookup switches changed inside the result window are persisted by the host", async (t) => {
+test("result-window lookup and model switches are persisted by the host", async (t) => {
   const fakeHelperScript = String.raw`
 param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F25')
 [Console]::Out.WriteLine('{"type":"ready","hotkey":"Ctrl+Alt+Shift+F25"}')
 [Console]::Out.WriteLine('{"type":"lookup-settings","hoverLookup":false,"selectionLookup":true,"fontScale":125}')
+[Console]::Out.WriteLine('{"type":"model-settings","provider":"alpha","model":"vision-lite","name":"Vision Lite"}')
 while ($true) {
   Start-Sleep -Milliseconds 100
   $control = Join-Path $StateDir 'helper-control.json'
@@ -613,16 +622,27 @@ while ($true) {
   const deadline = Date.now() + 4_000;
   while (Date.now() < deadline) {
     saved = await fs.readFile(settingsPath, "utf8").then(JSON.parse).catch(() => null);
-    if (saved?.hoverLookup === false && saved?.fontScale === 125) break;
+    if (
+      saved?.hoverLookup === false &&
+      saved?.fontScale === 125 &&
+      saved?.provider === "alpha" &&
+      saved?.model === "vision-lite"
+    ) {
+      break;
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(saved.hoverLookup, false);
   assert.equal(saved.selectionLookup, true);
   assert.equal(saved.fontScale, 125);
+  assert.equal(saved.provider, "alpha");
+  assert.equal(saved.model, "vision-lite");
   const status = await harness.call("/dsh-screenshot-translator/status");
   assert.equal(status.body.settings.hoverLookup, false);
   assert.equal(status.body.settings.selectionLookup, true);
   assert.equal(status.body.settings.fontScale, 125);
+  assert.equal(status.body.settings.provider, "alpha");
+  assert.equal(status.body.settings.model, "vision-lite");
 });
 
 test("dictionary route accepts ECDICT CSV and exposes English-to-Chinese entries", async (t) => {

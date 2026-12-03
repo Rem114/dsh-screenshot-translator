@@ -8,6 +8,9 @@
 - Capture the native WinForms double-click message directly and correct the selection after the control finishes its word-selection handling.
 - Populate the word tab from local dictionary results when the model returns no word entries, avoiding a false partial-analysis warning.
 - Add offline speech playback through installed Windows voices, preferring Japanese dictionary readings.
+- Move recent translations into a right-side drawer so the settings page stays compact.
+- Save model changes immediately from the settings page and wait for stored settings before serving status or capture requests.
+- Turn the model label in the result window into a grouped quick-switch menu for future screenshots.
 - Retry transient Windows sharing violations when atomically replacing result files.
 - Clear stale hover lookups when the pointer leaves the pinned source text.
 

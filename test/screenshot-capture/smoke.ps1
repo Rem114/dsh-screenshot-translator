@@ -678,7 +678,12 @@ try {
         $summary.partialResultShown = $true
 
         Write-Utf8JsonAtomic -Path $resultPath -Value ([ordered]@{
-            ok = $true; model = 'smoke-model'; markdown = "# 完整报告`n$translationMarker"
+            ok = $true; provider = 'smoke-provider'; model = 'smoke-model'
+            availableModels = @(
+                [ordered]@{ provider='smoke-provider'; providerName='Smoke Provider'; model='smoke-model'; name='Smoke Vision'; imageCapability='supported' },
+                [ordered]@{ provider='alternate-provider'; providerName='Alternate Provider'; model='alternate-vision'; name='Alternate Vision'; imageCapability='supported' }
+            )
+            markdown = "# 完整报告`n$translationMarker"
             structured = [ordered]@{
                 sourceLanguage = 'en'; sourceType = 'sentence'; recognizedText = $originalMarker; translationZh = $translationMarker
                 translationEn = 'The fast brown fox jumps over the lazy dog.'
@@ -733,8 +738,14 @@ try {
         if ($allText.Contains('顶部固定显示') -or $allText.Contains('可悬停或划选单词')) {
             throw 'The obsolete original-text instruction label is still visible.'
         }
-        foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部')) {
+        foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部', 'Model: Smoke Vision')) {
             if (-not $allText.Contains($label)) { throw "Unified result window is missing $label." }
+        }
+        if (-not [DshCaptureSmokeNative]::IsDescendantEnabledByText(
+            $resultWindow,
+            'Model: Smoke Vision ▾'
+        )) {
+            throw 'The result model selector is not enabled despite an available model catalog.'
         }
         $gearBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '⚙')
         $closeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '×')

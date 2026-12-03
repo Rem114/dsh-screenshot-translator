@@ -280,6 +280,45 @@ function Get-ResultArrayProperty {
     return @($value)
 }
 
+function ConvertTo-ResultModelOptions {
+    param([object[]]$Entries = @())
+
+    $options = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry -or $options.Count -ge 100) { continue }
+        $provider = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'provider'
+        ) -MaximumLength 200
+        $model = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'model'
+        ) -MaximumLength 200
+        $providerName = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'providerName'
+        ) -MaximumLength 200
+        $name = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'name'
+        ) -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($provider) -or [string]::IsNullOrWhiteSpace($model)) {
+            continue
+        }
+        $key = ('{0}|{1}' -f $provider, $model).ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        [void]$options.Add([pscustomobject]@{
+            Provider = $provider
+            ProviderName = if ([string]::IsNullOrWhiteSpace($providerName)) {
+                $provider
+            } else {
+                $providerName
+            }
+            Model = $model
+            Name = if ([string]::IsNullOrWhiteSpace($name)) { $model } else { $name }
+        })
+    }
+    return $options.ToArray()
+}
+
 function Get-FirstDisplayText {
     param([object[]]$Values)
 
@@ -1041,6 +1080,16 @@ function Get-ResultViewContent {
     $structuredMarkdown = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'markdown')
     $rootMarkdown = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'markdown')
     $rootText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'text')
+    $resultProvider = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty -InputObject $Result -Name 'provider'
+    ) -MaximumLength 200
+    $resultModel = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty -InputObject $Result -Name 'model'
+    ) -MaximumLength 300
+    $availableModels = @(
+        ConvertTo-ResultModelOptions `
+            -Entries @(Get-ResultArrayProperty -InputObject $Result -Name 'availableModels')
+    )
     $fallbackText = Get-FirstDisplayText -Values @($structuredMarkdown, $rootMarkdown, $rootText)
     $wordLookupData = Get-WordLookupData -Entries $words
     $lookupWordData = Get-WordLookupData -Entries $lookupWords -MaximumEntries 200
@@ -1132,6 +1181,9 @@ function Get-ResultViewContent {
         }
         Mode              = $mode
         ReportText        = $reportText.Trim()
+        Provider          = $resultProvider
+        Model             = $resultModel
+        AvailableModels   = @($availableModels)
     }
 }
 
@@ -2754,13 +2806,21 @@ function Show-ResultBubble {
     $statusLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($statusLabel)
 
-    $modelLabel = [System.Windows.Forms.Label]::new()
+    $modelLabel = [DshCapture.ResultPillButton]::new()
+    $modelLabel.Name = 'ResultModelSelector'
     $modelLabel.Text = ''
-    $modelLabel.ForeColor = $palette.TextFaint
+    $modelLabel.AccessibleName = '切换截图翻译模型'
+    $modelLabel.Enabled = $false
+    $modelLabel.BackColor = $palette.Header
+    $modelLabel.FillColor = $palette.Header
+    $modelLabel.HoverFillColor = $palette.Hover
+    $modelLabel.PressedFillColor = $palette.Pressed
+    $modelLabel.CaptionColor = $palette.TextFaint
+    $modelLabel.CornerRadius = 8
+    $modelLabel.LeftAlignText = $true
     $modelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
-    $modelLabel.AutoEllipsis = $true
-    $modelLabel.AutoSize = $false
-    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(13, 28, [Math]::Max(80, $contentWidth - 138), 20)
+    $modelLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(9, 24, [Math]::Max(80, $contentWidth - 134), 25)
     $modelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($modelLabel)
 
@@ -3111,6 +3171,10 @@ function Show-ResultBubble {
         Footer             = $footer
         Status             = $statusLabel
         Model              = $modelLabel
+        SelectedProvider   = ''
+        SelectedModel      = ''
+        AvailableModels    = @()
+        ModelMenu          = $null
         Copy               = $copyButton
         SpeakButton        = $speakButton
         CurrentSpeechText  = ''
@@ -3165,6 +3229,13 @@ function Show-ResultBubble {
             }
         }
         [void](Speak-ResultPronunciation -ResultState $state)
+    }.GetNewClosure())
+    $modelLabel.Add_Click({
+        if (-not $state.Model.Enabled -or $null -eq $state.ModelMenu) { return }
+        $state.ModelMenu.Show(
+            $state.Model,
+            [System.Drawing.Point]::new(0, $state.Model.Height)
+        )
     }.GetNewClosure())
     Set-ResultPane -ResultState $state -Kind 'translation'
     Apply-ResultInteractionSettings -ResultState $state
@@ -3531,6 +3602,10 @@ function Show-ResultBubble {
     $form.Add_FormClosed({
         param($sender, $eventArgs)
         try {
+            if ($null -ne $state.ModelMenu) {
+                $state.ModelMenu.Dispose()
+                $state.ModelMenu = $null
+            }
             if ($null -ne $state.SpeechSynthesizer) {
                 try {
                     $state.SpeechSynthesizer.SpeakAsyncCancelAll()
@@ -3581,6 +3656,94 @@ function Show-ResultBubble {
         $Id, $layout.Mode, $layout.Main, $layout.Words, $layout.Grammar, $virtualBounds, $SelectionBounds
     )
     return $form
+}
+
+function Update-ResultModelSelector {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Model) { return }
+    if ($null -ne $ResultState.ModelMenu) {
+        $ResultState.ModelMenu.Dispose()
+        $ResultState.ModelMenu = $null
+    }
+    $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $menu.Tag = $ResultState
+    $menu.ShowCheckMargin = $true
+    $menu.ShowImageMargin = $false
+    $groups = @(
+        @($ResultState.AvailableModels) |
+            Where-Object {
+                $null -ne $_ -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.Provider) -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.Model)
+            } |
+            Group-Object -Property Provider
+    )
+    $modelCount = 0
+    foreach ($group in $groups) {
+        if ($menu.Items.Count -gt 0) {
+            [void]$menu.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+        }
+        $providerName = ConvertTo-SafeSingleLineText -Value $group.Group[0].ProviderName -MaximumLength 80
+        if ([string]::IsNullOrWhiteSpace($providerName)) { $providerName = [string]$group.Name }
+        $providerItem = [System.Windows.Forms.ToolStripMenuItem]::new($providerName)
+        $providerItem.Enabled = $false
+        $providerItem.Font = [System.Drawing.Font]::new(
+            'Segoe UI Semibold',
+            8.5,
+            [System.Drawing.FontStyle]::Regular
+        )
+        [void]$menu.Items.Add($providerItem)
+        foreach ($modelOption in $group.Group) {
+            $modelName = ConvertTo-SafeSingleLineText -Value $modelOption.Name -MaximumLength 120
+            if ([string]::IsNullOrWhiteSpace($modelName)) { $modelName = [string]$modelOption.Model }
+            $item = [System.Windows.Forms.ToolStripMenuItem]::new($modelName)
+            $item.Tag = [pscustomobject]@{
+                Provider = [string]$modelOption.Provider
+                Model = [string]$modelOption.Model
+                Name = $modelName
+            }
+            $item.Checked =
+                [string]$ResultState.SelectedProvider -eq [string]$modelOption.Provider -and
+                [string]$ResultState.SelectedModel -eq [string]$modelOption.Model
+            $item.ToolTipText = '{0} / {1}' -f $modelOption.Provider, $modelOption.Model
+            $item.Add_Click({
+                param($sender, $eventArgs)
+                $owner = $sender.Owner
+                $modelState = $owner.Tag
+                $choice = $sender.Tag
+                if ($null -eq $modelState -or $null -eq $choice) { return }
+                $modelState.SelectedProvider = [string]$choice.Provider
+                $modelState.SelectedModel = [string]$choice.Model
+                $modelState.Model.Text = 'Model: {0} ▾' -f [string]$choice.Name
+                foreach ($menuItem in @($owner.Items)) {
+                    if ($null -ne $menuItem.Tag) {
+                        $menuItem.Checked =
+                            [string]$menuItem.Tag.Provider -eq [string]$choice.Provider -and
+                            [string]$menuItem.Tag.Model -eq [string]$choice.Model
+                    }
+                }
+                Write-ProtocolEvent -Payload ([ordered]@{
+                    type     = 'model-settings'
+                    provider = [string]$choice.Provider
+                    model    = [string]$choice.Model
+                    name     = [string]$choice.Name
+                })
+            }.GetNewClosure())
+            [void]$menu.Items.Add($item)
+            $modelCount++
+        }
+    }
+    if ($modelCount -eq 0) {
+        $empty = [System.Windows.Forms.ToolStripMenuItem]::new('没有可切换的识图模型')
+        $empty.Enabled = $false
+        [void]$menu.Items.Add($empty)
+    }
+    $ResultState.ModelMenu = $menu
+    $ResultState.Model.ContextMenuStrip = $menu
+    $ResultState.Model.Enabled = $modelCount -gt 0
+    $ResultState.Model.AccessibleDescription =
+        if ($modelCount -gt 0) { '点击选择下一次截图使用的模型' } else { '没有可切换的识图模型' }
 }
 
 function Update-ResultBubble {
@@ -3699,12 +3862,28 @@ function Update-ResultBubble {
         }
         $state.ResultReady = $true
 
-        $model = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $Result -Name 'model') -MaximumLength 500
-        if (-not [string]::IsNullOrWhiteSpace($model)) {
-            $state.Model.Text = 'Model: {0}' -f $model
+        $state.SelectedProvider = [string]$view.Provider
+        $state.SelectedModel = [string]$view.Model
+        $state.AvailableModels = @($view.AvailableModels)
+        $selectedOption = @(
+            $state.AvailableModels |
+                Where-Object {
+                    [string]$_.Provider -eq [string]$state.SelectedProvider -and
+                    [string]$_.Model -eq [string]$state.SelectedModel
+                } |
+                Select-Object -First 1
+        )
+        $modelLabelText = if ($selectedOption.Count -gt 0) {
+            [string]$selectedOption[0].Name
+        } else {
+            [string]$state.SelectedModel
+        }
+        if (-not [string]::IsNullOrWhiteSpace($modelLabelText)) {
+            $state.Model.Text = 'Model: {0} ▾' -f $modelLabelText
         } else {
             $state.Model.Text = ''
         }
+        Update-ResultModelSelector -ResultState $state
         if ($isTruncated) {
             $state.Status.ForeColor = $palette.Warning
             $state.Status.Text = '已保留译文 · 详细分析达到输出上限'
@@ -3787,7 +3966,15 @@ function Update-ResultBubble {
         $state.SourceTypeBadge.FitToText()
         $state.Status.Text = '分析失败'
         $state.Status.ForeColor = $palette.Error
+        $state.SelectedProvider = ''
+        $state.SelectedModel = ''
+        $state.AvailableModels = @()
+        if ($null -ne $state.ModelMenu) {
+            $state.ModelMenu.Dispose()
+            $state.ModelMenu = $null
+        }
         $state.Model.Text = ''
+        $state.Model.Enabled = $false
         $state.ClipboardText = $display
         $state.Copy.Enabled = $true
         $state.ResultReady = $true
@@ -4686,6 +4873,7 @@ namespace DshCapture
         public Color OutlineColor { get; set; }
         public Color CaptionColor { get; set; }
         public bool ShowFocusRing { get; set; }
+        public bool LeftAlignText { get; set; }
 
         public ResultPillButton()
         {
@@ -4792,16 +4980,22 @@ namespace DshCapture
             PaintPillSurface(graphics);
 
             Color textColor = Enabled ? CaptionColor : Color.FromArgb(160, 169, 181);
+            Rectangle textBounds = LeftAlignText
+                ? new Rectangle(10, 0, Math.Max(0, Width - 20), Height)
+                : ClientRectangle;
+            TextFormatFlags textFlags =
+                (LeftAlignText ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter) |
+                TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPadding;
             TextRenderer.DrawText(
                 graphics,
                 Text,
                 Font,
-                ClientRectangle,
+                textBounds,
                 textColor,
-                TextFormatFlags.HorizontalCenter |
-                TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine |
-                TextFormatFlags.NoPadding
+                textFlags
             );
         }
     }

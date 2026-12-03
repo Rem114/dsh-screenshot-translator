@@ -181,7 +181,9 @@ It loads the resolver functions from the helper and verifies that a Japanese
 character inside `使っている` resolves to one text element, a dictionary-backed
 negative form `使わず` takes priority over its shorter fallback segments, the
 verb stem `渡さ` wins over the kana suffix `さ`, an unsegmented Japanese fallback
-stays on one text element, and English word fallback remains unchanged.
+stays on one text element, and English word fallback remains unchanged. It also
+builds the result-window model menu and verifies that selecting another model
+emits the expected `model-settings` protocol event.
 
 Run the protocol, control-file, and restart test:
 
@@ -243,6 +245,8 @@ result, and verifies through the actual child-window text that:
   the dictionary entry supplied in the structured lookup data;
 - the result toolbar includes an enabled offline speech button when a word is
   available;
+- the footer model selector is enabled when the result includes a vision-model
+  catalog and displays the current model;
 - switching tabs keeps the pinned original and does not open additional windows;
 - the unified window fits inside the virtual screen on wide and narrow inputs;
 - the layout function always returns one `single` rectangle;

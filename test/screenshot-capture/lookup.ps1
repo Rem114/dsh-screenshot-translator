@@ -26,7 +26,13 @@ if ($parseErrors.Count -gt 0) {
 $requiredFunctions = @(
     'Get-TextElementAtCharacterIndex',
     'Get-JapaneseLookupSegmentAtCharacterIndex',
-    'Get-WordAtCharacterIndex'
+    'Get-WordAtCharacterIndex',
+    'Get-ObjectProperty',
+    'ConvertTo-SafeDisplayText',
+    'Limit-DisplayText',
+    'ConvertTo-SafeSingleLineText',
+    'ConvertTo-ResultModelOptions',
+    'Update-ResultModelSelector'
 )
 $functionAsts = @(
     $ast.FindAll(
@@ -126,6 +132,65 @@ try {
         -Expected 'quick' `
         -Label 'English fallback'
 
+    $protocolEvents = New-Object System.Collections.Generic.List[object]
+    function Write-ProtocolEvent {
+        param([System.Collections.IDictionary]$Payload)
+        [void]$protocolEvents.Add($Payload)
+    }
+    $modelButton = [System.Windows.Forms.Button]::new()
+    $modelState = @{
+        Model = $modelButton
+        ModelMenu = $null
+        SelectedProvider = 'provider-one'
+        SelectedModel = 'vision-one'
+        AvailableModels = @(
+            [pscustomobject]@{
+                Provider='provider-one'; ProviderName='Provider One'
+                Model='vision-one'; Name='Vision One'
+            },
+            [pscustomobject]@{
+                Provider='provider-two'; ProviderName='Provider Two'
+                Model='vision-two'; Name='Vision Two'
+            }
+        )
+    }
+    try {
+        Update-ResultModelSelector -ResultState $modelState
+        Assert-Equal `
+            -Actual $modelState.ModelMenu.Items.Count `
+            -Expected 5 `
+            -Label 'model menu item count'
+        $alternate = @(
+            $modelState.ModelMenu.Items |
+                Where-Object {
+                    $null -ne $_.Tag -and
+                    [string]$_.Tag.Provider -eq 'provider-two' -and
+                    [string]$_.Tag.Model -eq 'vision-two'
+                }
+        )
+        if ($alternate.Count -ne 1) { throw 'Alternate model menu item was not created.' }
+        $alternate[0].PerformClick()
+        Assert-Equal `
+            -Actual $modelState.SelectedModel `
+            -Expected 'vision-two' `
+            -Label 'model menu selection'
+        Assert-Equal `
+            -Actual $protocolEvents.Count `
+            -Expected 1 `
+            -Label 'model protocol event count'
+        Assert-Equal `
+            -Actual $protocolEvents[0].type `
+            -Expected 'model-settings' `
+            -Label 'model protocol event type'
+        Assert-Equal `
+            -Actual $protocolEvents[0].provider `
+            -Expected 'provider-two' `
+            -Label 'model protocol provider'
+    } finally {
+        if ($null -ne $modelState.ModelMenu) { $modelState.ModelMenu.Dispose() }
+        $modelButton.Dispose()
+    }
+
     [ordered]@{
         ok = $true
         segmentedJapanese = '使'
@@ -133,6 +198,7 @@ try {
         japaneseNegativeForm = '使わず'
         japaneseVerbStem = '渡さ'
         englishFallback = 'quick'
+        modelQuickSwitch = 'provider-two/vision-two'
     } | ConvertTo-Json
 } finally {
     $box.Dispose()

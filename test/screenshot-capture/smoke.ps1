@@ -991,6 +991,18 @@ try {
             throw 'The result window did not return to its original size after restoring.'
         }
 
+        $preMinimizeBoundsContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            $preMinimizePhysicalBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        } finally {
+            if ($preMinimizeBoundsContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $preMinimizeBoundsContext
+                )
+            }
+        }
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '最小化')) {
             throw 'Could not minimize the result window.'
         }
@@ -1025,6 +1037,12 @@ try {
         $iconLockProbe.Dispose()
         $summary.minimizedIconUnlocked = $true
         if ($minimizedForeground -eq $resultWindow -or
+            [Math]::Abs(
+                $minimizedBounds.Left - $preMinimizePhysicalBounds.Left
+            ) -gt 2 -or
+            [Math]::Abs(
+                $minimizedBounds.Top - $preMinimizePhysicalBounds.Top
+            ) -gt 2 -or
             [Math]::Abs($minimizedWidth - $expectedMinimizedSize) -gt 2 -or
             [Math]::Abs($minimizedHeight - $expectedMinimizedSize) -gt 2 -or
             -not [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow) -or
@@ -1032,9 +1050,10 @@ try {
             -not [DshCaptureSmokeNative]::IsWindowInsideVirtualScreen($resultWindow) -or
             -not $minimizedText.Contains('谷歌翻译图标')) {
             throw (
-                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expected={4}; dpi={5}; foreground=0x{6:X}; text={7}' -f
+                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expectedPos={4},{5}; expectedSize={6}; dpi={7}; foreground=0x{8:X}; text={9}' -f
                 $minimizedBounds.Left, $minimizedBounds.Top,
                 $minimizedBounds.Right, $minimizedBounds.Bottom,
+                $preMinimizePhysicalBounds.Left, $preMinimizePhysicalBounds.Top,
                 $expectedMinimizedSize, $windowDpi,
                 $minimizedForeground.ToInt64(),
                 $minimizedText.Replace([Environment]::NewLine, ' | ')
@@ -1066,6 +1085,36 @@ try {
                 $regionCenterInside, $regionTopInside
             )
         }
+
+        $minimizedDragLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
+            $resultWindow,
+            '谷歌翻译图标',
+            80
+        )) {
+            throw 'Could not drag the circular minimized icon.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'minimized icon drag' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring(
+                [Math]::Min($minimizedDragLogBefore, $currentLog.Length)
+            ).Contains(('Result minimized icon moved for {0};' -f $captureId))
+        }
+        $draggedMinimizedBounds =
+            [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if ($draggedMinimizedBounds.Top - $minimizedBounds.Top -lt 40 -or
+            [Math]::Abs(
+                ($draggedMinimizedBounds.Right - $draggedMinimizedBounds.Left) -
+                $minimizedWidth
+            ) -gt 2 -or
+            [Math]::Abs(
+                ($draggedMinimizedBounds.Bottom - $draggedMinimizedBounds.Top) -
+                $minimizedHeight
+            ) -gt 2) {
+            throw 'Dragging the circular icon moved or restored the wrong window.'
+        }
+        $summary.minimizedIconDragged = $true
+
         $minimizedUpdateLogBefore = (Read-LogSafe $logPath).Length
         $minimizedUpdateForegroundBefore = [DshCaptureSmokeNative]::GetForegroundWindow()
         Start-Sleep -Milliseconds 80
@@ -1079,8 +1128,13 @@ try {
         $boundsAfterMinimizedUpdate =
             [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
         $minimizedUpdateForegroundAfter = [DshCaptureSmokeNative]::GetForegroundWindow()
-        if ($minimizedUpdateForegroundAfter -eq $resultWindow -or
-            $minimizedUpdateForegroundAfter -ne $minimizedUpdateForegroundBefore -or
+        if ($minimizedUpdateForegroundAfter -ne $minimizedUpdateForegroundBefore -or
+            [Math]::Abs(
+                $boundsAfterMinimizedUpdate.Left - $draggedMinimizedBounds.Left
+            ) -gt 2 -or
+            [Math]::Abs(
+                $boundsAfterMinimizedUpdate.Top - $draggedMinimizedBounds.Top
+            ) -gt 2 -or
             [Math]::Abs(
                 ($boundsAfterMinimizedUpdate.Right - $boundsAfterMinimizedUpdate.Left) -
                 $minimizedWidth
@@ -1104,8 +1158,10 @@ try {
             0x0084,
             [IntPtr]::Zero,
             [DshCaptureSmokeNative]::MakeLParam(
-                $minimizedBounds.Left + 1,
-                [int](($minimizedBounds.Top + $minimizedBounds.Bottom) / 2)
+                $draggedMinimizedBounds.Left + 1,
+                [int](
+                    ($draggedMinimizedBounds.Top + $draggedMinimizedBounds.Bottom) / 2
+                )
             )
         )
         if ($minimizedEdgeHit -ne 1) {
@@ -1183,17 +1239,33 @@ try {
             ).Contains(('Result restored from floating window for {0}; state=' -f $captureId)) -and
                 [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow))
         }
-        $restoredFromMinimizedBounds =
-            [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $restoredBoundsContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            $restoredFromMinimizedBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        } finally {
+            if ($restoredBoundsContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $restoredBoundsContext
+                )
+            }
+        }
         if ([Math]::Abs(
+                $restoredFromMinimizedBounds.Left - $draggedMinimizedBounds.Left
+            ) -gt 2 -or
+            [Math]::Abs(
+                $restoredFromMinimizedBounds.Top - $draggedMinimizedBounds.Top
+            ) -gt 2 -or
+            [Math]::Abs(
                 ($restoredFromMinimizedBounds.Right - $restoredFromMinimizedBounds.Left) -
-                ($normalBounds.Right - $normalBounds.Left)
+                ($preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left)
             ) -gt 2 -or
             [Math]::Abs(
                 ($restoredFromMinimizedBounds.Bottom - $restoredFromMinimizedBounds.Top) -
-                ($normalBounds.Bottom - $normalBounds.Top)
+                ($preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top)
             ) -gt 2) {
-            throw 'The floating window did not restore the original result size.'
+            throw 'The floating window did not restore at the icon position and original size.'
         }
         $summary.windowCaptionControls = $true
         $summary.floatingMinimizeWindow = $true

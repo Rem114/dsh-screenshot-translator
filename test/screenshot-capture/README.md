@@ -156,10 +156,11 @@ through `WM_NCHITTEST`. Rich-text controls hide system scrollbars so the result
 does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrolling
 continue to work. It remains one draggable window on both wide and narrow screens.
 Dragging the title while maximized restores the window beneath the pointer and
-continues the move. Minimizing swaps the same window to a circular topmost Google
-Translate icon in the lower-right corner. Left-click restores the result and the
-right-click menu provides restore and close actions. There are no separate word or
-meaning forms to manage.
+continues the move. Minimizing swaps the same window to a draggable circular
+topmost Google Translate icon at the original result-window position. Left-click
+restores the result at the icon's current position and the right-click menu
+provides restore and close actions. There are no separate word or meaning forms to
+manage.
 
 ## Control files
 
@@ -243,7 +244,9 @@ result, and verifies through the actual child-window text that:
 - maximize changes to a restore control and returns to the original window size;
 - dragging a maximized title bar restores the original size and moves the window;
 - minimize replaces the full result with a 64-DIP topmost circular icon window,
-  scaled with the monitor DPI;
+  scaled with the monitor DPI at the result window's original position;
+- dragging moves the circular icon without triggering its restore click, and a
+  later click restores the full window at the icon's current position;
 - the icon window is a tabbable push-button with an accessible `谷歌翻译图标`
   label and restores with either Enter or a physical left-click;
 - minimizing from a maximized window restores it as maximized;
@@ -293,13 +296,14 @@ contents, or drag feel through synthetic input. Those remain manual checks.
    pinned original text remains available and scroll positions do not break.
 8. Use the upper-right controls to minimize, maximize, restore, and close the
    unified window. Confirm minimize leaves a circular Google Translate icon at the
-   lower-right without taking keyboard focus from the previous application.
-   Confirm left-click restores the result and the right-click menu can restore or
-   close it. Dragging a maximized title bar restores it under the pointer, and
-   Escape still closes the full window. Repeat minimization from the taskbar while
-   maximized.
-9. Create result windows on two monitors, minimize both, and confirm each monitor
-   keeps an independent lower-right stack that can be restored and closed.
+   result window's original upper-left position without taking keyboard focus from
+   the previous application. Drag the icon to another spot and confirm releasing
+   it does not restore the window. Confirm left-click restores it at that new
+   position and the right-click menu can restore or close it. Dragging a maximized
+   title bar restores it under the pointer, and Escape still closes the full
+   window. Repeat minimization from the taskbar while maximized.
+9. Create result windows on two monitors, minimize both, and confirm each circle
+   appears on its original monitor and can be dragged independently.
 10. Open and close the lower-left settings gear. Confirm the interaction panel
     appears above it and remains fully inside the window at compact sizes.
 11. Confirm **复制全部** copies the complete Markdown report, or the complete

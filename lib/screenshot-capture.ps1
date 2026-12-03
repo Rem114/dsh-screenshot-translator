@@ -2183,30 +2183,24 @@ function Enter-ResultMinimizedState {
     $dpiScale = [Math]::Max(1.0, [double]$windowDpi / 96.0)
     $miniWidth = [Math]::Max(64, [int][Math]::Round(64 * $dpiScale))
     $miniHeight = $miniWidth
-    $screenMargin = [Math]::Max(18, [int][Math]::Round(18 * $dpiScale))
-    $stackGap = [Math]::Max(8, [int][Math]::Round(8 * $dpiScale))
-    $stackIndex = 0
-    foreach ($otherForm in @($script:ResultWindows.Values)) {
-        if ($null -eq $otherForm -or $otherForm.IsDisposed -or
-            [object]::ReferenceEquals($otherForm, $form)) {
-            continue
-        }
-        $otherState = $otherForm.Tag
-        if ($null -ne $otherState -and [bool]$otherState.IsMinimized) {
-            $otherScreen = [System.Windows.Forms.Screen]::FromControl($otherForm)
-            if ([string]$otherScreen.DeviceName -eq [string]$screen.DeviceName) {
-                $stackIndex++
-            }
-        }
+    $edgeMargin = 0
+    $preferredX = if ($ResultState.MinimizedBounds.Width -gt 0) {
+        $ResultState.MinimizedBounds.Left
+    } else {
+        $workingArea.Left + $edgeMargin
     }
-    $miniX = [Math]::Max(
-        $workingArea.Left + 12,
-        $workingArea.Right - $miniWidth - $screenMargin
+    $preferredY = if ($ResultState.MinimizedBounds.Height -gt 0) {
+        $ResultState.MinimizedBounds.Top
+    } else {
+        $workingArea.Top + $edgeMargin
+    }
+    $miniX = [Math]::Min(
+        [Math]::Max($preferredX, $workingArea.Left + $edgeMargin),
+        $workingArea.Right - $miniWidth - $edgeMargin
     )
-    $miniY = [Math]::Max(
-        $workingArea.Top + 12,
-        $workingArea.Bottom - $miniHeight - $screenMargin -
-            ($stackIndex * ($miniHeight + $stackGap))
+    $miniY = [Math]::Min(
+        [Math]::Max($preferredY, $workingArea.Top + $edgeMargin),
+        $workingArea.Bottom - $miniHeight - $edgeMargin
     )
     $miniSize = [System.Drawing.Size]::new($miniWidth, $miniHeight)
 
@@ -2276,7 +2270,12 @@ function Restore-ResultMinimizedWindow {
         $ResultState.ContentHost.Visible = $true
         if ($ResultState.MinimizedBounds.Width -gt 0 -and
             $ResultState.MinimizedBounds.Height -gt 0) {
-            $form.Bounds = $ResultState.MinimizedBounds
+            $restoredBounds = $ResultState.MinimizedBounds
+            if ($ResultState.MinimizedState -ne
+                [System.Windows.Forms.FormWindowState]::Maximized) {
+                $restoredBounds.Location = $form.Location
+            }
+            $form.Bounds = $restoredBounds
         }
         $form.MinimumSize = $ResultState.MinimizedMinimumSize
         $form.MaximumSize = $ResultState.MinimizedMaximumSize
@@ -2284,6 +2283,9 @@ function Restore-ResultMinimizedWindow {
             $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
         } else {
             $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+            Set-FormInsideBounds `
+                -Form $form `
+                -VirtualBounds $ResultState.VirtualBounds
         }
         $chromeFactor = [Math]::Min(
             1.6,
@@ -3765,7 +3767,82 @@ function Show-ResultBubble {
     $restoreFromMinimizedIcon = {
         Restore-ResultMinimizedWindow -ResultState $state
     }.GetNewClosure()
+    $minimizedIconDrag = @{
+        Active        = $false
+        Dragging      = $false
+        SuppressClick = $false
+        StartCursor   = [System.Drawing.Point]::Empty
+        StartLocation = [System.Drawing.Point]::Empty
+    }
+    $minimizedIcon.Add_MouseDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -ne [System.Windows.Forms.MouseButtons]::Left) {
+            return
+        }
+        $minimizedIconDrag.Active = $true
+        $minimizedIconDrag.Dragging = $false
+        $minimizedIconDrag.SuppressClick = $false
+        $minimizedIconDrag.StartCursor = [System.Windows.Forms.Cursor]::Position
+        $minimizedIconDrag.StartLocation = $form.Location
+        $sender.Capture = $true
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseMove({
+        param($sender, $eventArgs)
+        if (-not $minimizedIconDrag.Active -or
+            [System.Windows.Forms.Control]::MouseButtons -ne
+                [System.Windows.Forms.MouseButtons]::Left) {
+            return
+        }
+        $cursor = [System.Windows.Forms.Cursor]::Position
+        $dragSize = [System.Windows.Forms.SystemInformation]::DragSize
+        $distanceX = [Math]::Abs(
+            $cursor.X - $minimizedIconDrag.StartCursor.X
+        )
+        $distanceY = [Math]::Abs(
+            $cursor.Y - $minimizedIconDrag.StartCursor.Y
+        )
+        if (-not $minimizedIconDrag.Dragging -and
+            $distanceX -lt $dragSize.Width -and
+            $distanceY -lt $dragSize.Height) {
+            return
+        }
+        $minimizedIconDrag.Dragging = $true
+        $minimizedIconDrag.SuppressClick = $true
+        $newX = $minimizedIconDrag.StartLocation.X +
+            ($cursor.X - $minimizedIconDrag.StartCursor.X)
+        $newY = $minimizedIconDrag.StartLocation.Y +
+            ($cursor.Y - $minimizedIconDrag.StartCursor.Y)
+        $virtualBounds = $state.VirtualBounds
+        $newX = [Math]::Min(
+            [Math]::Max($newX, $virtualBounds.Left + 4),
+            $virtualBounds.Right - $form.Width - 4
+        )
+        $newY = [Math]::Min(
+            [Math]::Max($newY, $virtualBounds.Top + 4),
+            $virtualBounds.Bottom - $form.Height - 4
+        )
+        $form.Location = [System.Drawing.Point]::new($newX, $newY)
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseUp({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            $wasDragging = [bool]$minimizedIconDrag.Dragging
+            $minimizedIconDrag.Active = $false
+            $minimizedIconDrag.Dragging = $false
+            $sender.Capture = $false
+            if ($wasDragging) {
+                Write-Log -Message (
+                    'Result minimized icon moved for {0}; location={1}.' -f
+                    $state.Id, $form.Location
+                )
+            }
+        }
+    }.GetNewClosure())
     $minimizedIcon.Add_Click({
+        if ($minimizedIconDrag.SuppressClick) {
+            $minimizedIconDrag.SuppressClick = $false
+            return
+        }
         & $restoreFromMinimizedIcon
     }.GetNewClosure())
     $minimizedIcon.Add_KeyDown({

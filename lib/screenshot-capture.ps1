@@ -280,6 +280,45 @@ function Get-ResultArrayProperty {
     return @($value)
 }
 
+function ConvertTo-ResultModelOptions {
+    param([object[]]$Entries = @())
+
+    $options = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry -or $options.Count -ge 100) { continue }
+        $provider = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'provider'
+        ) -MaximumLength 200
+        $model = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'model'
+        ) -MaximumLength 200
+        $providerName = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'providerName'
+        ) -MaximumLength 200
+        $name = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'name'
+        ) -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($provider) -or [string]::IsNullOrWhiteSpace($model)) {
+            continue
+        }
+        $key = ('{0}|{1}' -f $provider, $model).ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        [void]$options.Add([pscustomobject]@{
+            Provider = $provider
+            ProviderName = if ([string]::IsNullOrWhiteSpace($providerName)) {
+                $provider
+            } else {
+                $providerName
+            }
+            Model = $model
+            Name = if ([string]::IsNullOrWhiteSpace($name)) { $model } else { $name }
+        })
+    }
+    return $options.ToArray()
+}
+
 function Get-FirstDisplayText {
     param([object[]]$Values)
 
@@ -472,6 +511,9 @@ function Resize-ResultChromeForScale {
     param([hashtable]$ResultState, [double]$Factor)
 
     if ($null -eq $ResultState) { return }
+    if ($ResultState.ContainsKey('IsMinimized') -and $ResultState.IsMinimized) {
+        return
+    }
     $contentWidth = if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
         [Math]::Max(1, $ResultState.Form.ClientSize.Width - 14)
     } else {
@@ -514,7 +556,14 @@ function Resize-ResultChromeForScale {
         $copyHeight = [Math]::Max(34, [int]$copyTextSize.Height + 12)
         $copyWidth = [Math]::Max(103, [int]$copyTextSize.Width + 26)
         $copyLeft = [Math]::Max(130, $contentWidth - 13 - $copyWidth)
-        $statusWidth = [Math]::Max(80, $copyLeft - 24)
+        $settingsSize = if ($null -ne $ResultState.SettingsButton -and
+            -not $ResultState.SettingsButton.IsDisposed) {
+            [Math]::Max(36, [int][Math]::Round(36 * [Math]::Min(1.25, $Factor)))
+        } else {
+            0
+        }
+        $footerTextLeft = if ($settingsSize -gt 0) { 16 + $settingsSize } else { 13 }
+        $statusWidth = [Math]::Max(80, $copyLeft - $footerTextLeft - 11)
         $statusTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
             [string]$ResultState.Status.Text,
             $ResultState.Status.Font,
@@ -532,10 +581,10 @@ function Resize-ResultChromeForScale {
         $ResultState.Footer.Height = $footerHeight
         $ResultState.Status.AutoEllipsis = $false
         $ResultState.Status.Bounds = [System.Drawing.Rectangle]::new(
-            13, $statusTop, $statusWidth, $statusHeight
+            $footerTextLeft, $statusTop, $statusWidth, $statusHeight
         )
         $ResultState.Model.Bounds = [System.Drawing.Rectangle]::new(
-            13, $statusTop + $statusHeight + 1, $statusWidth, $modelHeight
+            $footerTextLeft, $statusTop + $statusHeight + 1, $statusWidth, $modelHeight
         )
         $ResultState.Copy.Bounds = [System.Drawing.Rectangle]::new(
             $copyLeft,
@@ -543,6 +592,25 @@ function Resize-ResultChromeForScale {
             $copyWidth,
             $copyHeight
         )
+        if ($null -ne $ResultState.SettingsButton -and
+            -not $ResultState.SettingsButton.IsDisposed -and $settingsSize -gt 0) {
+            $ResultState.SettingsButton.Bounds = [System.Drawing.Rectangle]::new(
+                8,
+                [Math]::Max(0, [int](($footerHeight - $settingsSize) / 2)),
+                $settingsSize,
+                $settingsSize
+            )
+        }
+        if ($null -ne $ResultState.SettingsPanel -and
+            -not $ResultState.SettingsPanel.IsDisposed) {
+            $panelBottom = $ResultState.Footer.Top - 8
+            $ResultState.SettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
+                8,
+                [Math]::Max(49, $panelBottom - $ResultState.SettingsPanel.Height),
+                $ResultState.SettingsPanel.Width,
+                $ResultState.SettingsPanel.Height
+            )
+        }
         if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
             $baseMinimumHeight = 420
             $scaledMinimumHeight = $baseMinimumHeight +
@@ -1041,6 +1109,16 @@ function Get-ResultViewContent {
     $structuredMarkdown = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'markdown')
     $rootMarkdown = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'markdown')
     $rootText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'text')
+    $resultProvider = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty -InputObject $Result -Name 'provider'
+    ) -MaximumLength 200
+    $resultModel = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty -InputObject $Result -Name 'model'
+    ) -MaximumLength 300
+    $availableModels = @(
+        ConvertTo-ResultModelOptions `
+            -Entries @(Get-ResultArrayProperty -InputObject $Result -Name 'availableModels')
+    )
     $fallbackText = Get-FirstDisplayText -Values @($structuredMarkdown, $rootMarkdown, $rootText)
     $wordLookupData = Get-WordLookupData -Entries $words
     $lookupWordData = Get-WordLookupData -Entries $lookupWords -MaximumEntries 200
@@ -1132,6 +1210,9 @@ function Get-ResultViewContent {
         }
         Mode              = $mode
         ReportText        = $reportText.Trim()
+        Provider          = $resultProvider
+        Model             = $resultModel
+        AvailableModels   = @($availableModels)
     }
 }
 
@@ -1492,9 +1573,10 @@ function Add-CardDragBehavior {
     )
 
     $drag = @{
-        Active       = $false
-        StartCursor  = [System.Drawing.Point]::Empty
-        StartLocation = [System.Drawing.Point]::Empty
+        Active               = $false
+        RestoreFromMaximized = $false
+        StartCursor          = [System.Drawing.Point]::Empty
+        StartLocation        = [System.Drawing.Point]::Empty
     }
 
     foreach ($control in @($DragControls)) {
@@ -1505,6 +1587,8 @@ function Add-CardDragBehavior {
                 return
             }
             $drag.Active = $true
+            $drag.RestoreFromMaximized =
+                $Form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized
             $drag.StartCursor = [System.Windows.Forms.Cursor]::Position
             $drag.StartLocation = $Form.Location
             $sender.Capture = $true
@@ -1516,6 +1600,45 @@ function Add-CardDragBehavior {
                 return
             }
             $cursor = [System.Windows.Forms.Cursor]::Position
+            if ($drag.RestoreFromMaximized) {
+                # Match the desktop convention: a click does nothing, while a
+                # real drag first restores the window beneath the pointer.
+                $dragSize = [System.Windows.Forms.SystemInformation]::DragSize
+                $distanceX = [Math]::Abs($cursor.X - $drag.StartCursor.X)
+                $distanceY = [Math]::Abs($cursor.Y - $drag.StartCursor.Y)
+                if ($distanceX -lt $dragSize.Width -and $distanceY -lt $dragSize.Height) {
+                    return
+                }
+
+                $restoreBounds = $Form.RestoreBounds
+                $workingArea = [System.Windows.Forms.Screen]::FromControl($Form).WorkingArea
+                $relativeX = if ($workingArea.Width -gt 0) {
+                    [Math]::Min(1.0, [Math]::Max(
+                        0.0,
+                        ([double]$cursor.X - $workingArea.Left) / $workingArea.Width
+                    ))
+                } else {
+                    0.5
+                }
+                $restoredX = [int][Math]::Round($cursor.X - ($restoreBounds.Width * $relativeX))
+                $restoredY = $cursor.Y - 18
+                $Form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+                $Form.Bounds = [System.Drawing.Rectangle]::new(
+                    $restoredX,
+                    $restoredY,
+                    $restoreBounds.Width,
+                    $restoreBounds.Height
+                )
+                Set-FormInsideBounds -Form $Form -VirtualBounds $VirtualBounds
+                $drag.StartCursor = $cursor
+                $drag.StartLocation = $Form.Location
+                $drag.RestoreFromMaximized = $false
+                if ($null -ne $ResultState) {
+                    $ResultState.UserMoved = $true
+                }
+                return
+            }
+
             $newX = $drag.StartLocation.X + ($cursor.X - $drag.StartCursor.X)
             $newY = $drag.StartLocation.Y + ($cursor.Y - $drag.StartCursor.Y)
             $maximumX = $VirtualBounds.Right - $Form.Width - 4
@@ -1532,6 +1655,7 @@ function Add-CardDragBehavior {
             param($sender, $eventArgs)
             if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
                 $drag.Active = $false
+                $drag.RestoreFromMaximized = $false
                 $sender.Capture = $false
             }
         }.GetNewClosure())
@@ -2005,6 +2129,186 @@ function Close-ResultSideCards {
     $ResultState.SideForms.Clear()
 }
 
+# Reuse the result form for minimized mode so its native handle and cleanup
+# lifecycle stay stable.
+function Enter-ResultMinimizedState {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Form -or
+        $ResultState.Form.IsDisposed -or $ResultState.Closing -or
+        $ResultState.IsMinimized) {
+        return
+    }
+
+    $form = $ResultState.Form
+    $currentState = $form.WindowState
+    $ResultState.MinimizedState = if (
+        $currentState -eq [System.Windows.Forms.FormWindowState]::Minimized
+    ) {
+        $ResultState.LastNonMinimizedState
+    } else {
+        $currentState
+    }
+    $ResultState.MinimizedBounds = if (
+        $ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Maximized -or
+        $currentState -eq [System.Windows.Forms.FormWindowState]::Minimized
+    ) {
+        $form.RestoreBounds
+    } else {
+        $form.Bounds
+    }
+    $ResultState.MinimizedMinimumSize = $form.MinimumSize
+    $ResultState.MinimizedMaximumSize = $form.MaximumSize
+    $ResultState.IsMinimized = $true
+
+    if ($ResultState.SettingsPanel.Visible) {
+        $ResultState.SettingsPanel.Visible = $false
+    }
+    Close-ResultSideCards -ResultState $ResultState
+
+    $screen = if ($ResultState.MinimizedBounds.Width -gt 0 -and
+        $ResultState.MinimizedBounds.Height -gt 0) {
+        [System.Windows.Forms.Screen]::FromRectangle($ResultState.MinimizedBounds)
+    } elseif ($form.IsHandleCreated) {
+        [System.Windows.Forms.Screen]::FromControl($form)
+    } else {
+        [System.Windows.Forms.Screen]::PrimaryScreen
+    }
+    $workingArea = $screen.WorkingArea
+    $windowDpi = if ($form.IsHandleCreated) {
+        [DshCapture.NativeMethods]::GetDpiForWindow($form.Handle)
+    } else {
+        [uint32]$form.DeviceDpi
+    }
+    $dpiScale = [Math]::Max(1.0, [double]$windowDpi / 96.0)
+    $miniWidth = [Math]::Max(64, [int][Math]::Round(64 * $dpiScale))
+    $miniHeight = $miniWidth
+    $edgeMargin = 0
+    $preferredX = if ($ResultState.MinimizedBounds.Width -gt 0) {
+        $ResultState.MinimizedBounds.Left
+    } else {
+        $workingArea.Left + $edgeMargin
+    }
+    $preferredY = if ($ResultState.MinimizedBounds.Height -gt 0) {
+        $ResultState.MinimizedBounds.Top
+    } else {
+        $workingArea.Top + $edgeMargin
+    }
+    $miniX = [Math]::Min(
+        [Math]::Max($preferredX, $workingArea.Left + $edgeMargin),
+        $workingArea.Right - $miniWidth - $edgeMargin
+    )
+    $miniY = [Math]::Min(
+        [Math]::Max($preferredY, $workingArea.Top + $edgeMargin),
+        $workingArea.Bottom - $miniHeight - $edgeMargin
+    )
+    $miniSize = [System.Drawing.Size]::new($miniWidth, $miniHeight)
+
+    $form.SuspendLayout()
+    try {
+        if ($currentState -ne [System.Windows.Forms.FormWindowState]::Normal) {
+            $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        $form.MinimumSize = [System.Drawing.Size]::Empty
+        $form.MaximumSize = [System.Drawing.Size]::Empty
+        $form.ResizeEnabled = $false
+        $form.CornerRadius = $miniWidth / 2.0
+        $form.Padding = [System.Windows.Forms.Padding]::new(0)
+        $ResultState.Header.Visible = $false
+        $ResultState.Footer.Visible = $false
+        $ResultState.ContentHost.Visible = $false
+        $form.Bounds = [System.Drawing.Rectangle]::new(
+            $miniX,
+            $miniY,
+            $miniWidth,
+            $miniHeight
+        )
+        $form.MinimumSize = $miniSize
+        $form.MaximumSize = $miniSize
+        $ResultState.MinimizedPanel.CornerRadius = $miniWidth / 2
+        $ResultState.MinimizedIcon.CornerRadius = $miniWidth / 2
+        $ResultState.MinimizedIcon.Invalidate()
+        $ResultState.MinimizedPanel.Visible = $true
+        $ResultState.MinimizedPanel.BringToFront()
+        $form.AccessibleName = '截图翻译已最小化悬浮窗'
+        $form.PerformLayout()
+    } finally {
+        $form.ResumeLayout($true)
+    }
+    # Hide first so focus returns to the previous app, then reveal the strip
+    # without activating it or consuming subsequent keyboard input.
+    $form.Hide()
+    [void][DshCapture.NativeMethods]::ShowWindow($form.Handle, 4)
+    Set-ResultWindowTopMost -Form $form
+    Write-Log -Message (
+        'Result minimized to floating window for {0}; bounds={1}.' -f
+        $ResultState.Id, $form.Bounds
+    )
+}
+
+function Restore-ResultMinimizedWindow {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Form -or
+        $ResultState.Form.IsDisposed -or -not $ResultState.IsMinimized) {
+        return
+    }
+
+    $form = $ResultState.Form
+    $form.SuspendLayout()
+    try {
+        $ResultState.IsMinimized = $false
+        $ResultState.MinimizedPanel.Visible = $false
+        $ResultState.MinimizedIcon.CornerRadius = 32
+        $form.MinimumSize = [System.Drawing.Size]::Empty
+        $form.MaximumSize = [System.Drawing.Size]::Empty
+        $form.ResizeEnabled = $true
+        $form.CornerRadius = 10.0
+        $form.Padding = [System.Windows.Forms.Padding]::new(7)
+        $ResultState.Header.Visible = $true
+        $ResultState.Footer.Visible = $true
+        $ResultState.ContentHost.Visible = $true
+        if ($ResultState.MinimizedBounds.Width -gt 0 -and
+            $ResultState.MinimizedBounds.Height -gt 0) {
+            $restoredBounds = $ResultState.MinimizedBounds
+            if ($ResultState.MinimizedState -ne
+                [System.Windows.Forms.FormWindowState]::Maximized) {
+                $restoredBounds.Location = $form.Location
+            }
+            $form.Bounds = $restoredBounds
+        }
+        $form.MinimumSize = $ResultState.MinimizedMinimumSize
+        $form.MaximumSize = $ResultState.MinimizedMaximumSize
+        if ($ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
+            $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
+        } else {
+            $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+            Set-FormInsideBounds `
+                -Form $form `
+                -VirtualBounds $ResultState.VirtualBounds
+        }
+        $chromeFactor = [Math]::Min(
+            1.6,
+            [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0)
+        )
+        Resize-ResultChromeForScale -ResultState $ResultState -Factor $chromeFactor
+        $form.AccessibleName = 'DSH 截图翻译主卡'
+        $form.PerformLayout()
+    } finally {
+        $form.ResumeLayout($true)
+    }
+    if (-not $form.Visible) {
+        $form.Show()
+    }
+    Set-ResultWindowTopMost -Form $form
+    $form.Activate()
+    [void][DshCapture.NativeMethods]::SetForegroundWindow($form.Handle)
+    Write-Log -Message (
+        'Result restored from floating window for {0}; state={1}.' -f
+        $ResultState.Id, $form.WindowState
+    )
+}
+
 function Show-ResultSideCard {
     param(
         [string]$Id,
@@ -2421,10 +2725,10 @@ function Close-AllResultBubbles {
         $form = $script:ResultWindows[$id]
         if ($null -ne $form) {
             try {
+                if ($null -ne $form.Tag -and $form.Tag -is [hashtable]) {
+                    Close-ResultSideCards -ResultState $form.Tag
+                }
                 if (-not $form.IsDisposed) {
-                    if ($null -ne $form.Tag -and $form.Tag -is [hashtable]) {
-                        Close-ResultSideCards -ResultState $form.Tag
-                    }
                     $form.Hide()
                     $form.Dispose()
                 }
@@ -2655,7 +2959,7 @@ function Show-ResultBubble {
     $form.Bounds = $mainBounds
     $form.TopMost = $true
     $form.CardBorderColor = $palette.Border
-    $form.ShowInTaskbar = $false
+    $form.ShowInTaskbar = $true
     $form.KeyPreview = $true
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
     $form.BackColor = $palette.Surface
@@ -2663,6 +2967,9 @@ function Show-ResultBubble {
     $form.MinimumSize = [System.Drawing.Size]::new(560, 420)
     $form.MaximumSize = [System.Drawing.Size]::new([Math]::Max(560, $virtualBounds.Width - 8), [Math]::Max(420, $virtualBounds.Height - 8))
     $contentWidth = [Math]::Max(1, $width - 14)
+    $captionButtonWidth = 46
+    $captionButtonHeight = 44
+    $captionGroupWidth = $captionButtonWidth * 3
 
     $header = [System.Windows.Forms.Panel]::new()
     $header.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -2682,7 +2989,12 @@ function Show-ResultBubble {
     $titleLabel.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9.5, [System.Drawing.FontStyle]::Regular)
     $titleLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
     $titleLabel.AutoSize = $false
-    $titleLabel.Bounds = [System.Drawing.Rectangle]::new(23, 0, [Math]::Max(88, $contentWidth - 175), 44)
+    $titleLabel.Bounds = [System.Drawing.Rectangle]::new(
+        23,
+        0,
+        [Math]::Max(88, $contentWidth - $captionGroupWidth - 132),
+        44
+    )
     $titleLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($titleLabel)
 
@@ -2693,35 +3005,66 @@ function Show-ResultBubble {
     $sourceTypeBadge.BackColor = $palette.Header
     $sourceTypeBadge.FillColor = $palette.PrimarySoft
     $sourceTypeBadge.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 8, [System.Drawing.FontStyle]::Regular)
-    $sourceTypeBadge.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 152, 10, 56, 24)
+    $sourceTypeBadge.Bounds = [System.Drawing.Rectangle]::new($contentWidth - $captionGroupWidth - 96, 10, 72, 24)
     $sourceTypeBadge.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($sourceTypeBadge)
 
-    $settingsButton = [DshCapture.ResultIconButton]::new()
-    $settingsButton.Text = '⚙'
-    $settingsButton.AccessibleName = '翻译交互设置'
-    $settingsButton.IconKind = 'gear'
-    $settingsButton.BackColor = $palette.Header
-    $settingsButton.FillColor = $palette.Header
-    $settingsButton.HoverFillColor = $palette.Hover
-    $settingsButton.PressedFillColor = $palette.Pressed
-    $settingsButton.CaptionColor = $palette.TextMuted
-    $settingsButton.CornerRadius = 18
-    $settingsButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 88, 4, 36, 36)
-    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-    $header.Controls.Add($settingsButton)
+    $minimizeButton = [DshCapture.ResultIconButton]::new()
+    $minimizeButton.Text = '最小化'
+    $minimizeButton.AccessibleName = '最小化截图翻译结果'
+    $minimizeButton.IconKind = 'minimize'
+    $minimizeButton.BackColor = $palette.Header
+    $minimizeButton.FillColor = $palette.Header
+    $minimizeButton.HoverFillColor = $palette.Hover
+    $minimizeButton.PressedFillColor = $palette.Pressed
+    $minimizeButton.CaptionColor = $palette.Text
+    $minimizeButton.CornerRadius = 0
+    $minimizeButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - $captionGroupWidth,
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
+    $minimizeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($minimizeButton)
+
+    $maximizeButton = [DshCapture.ResultIconButton]::new()
+    $maximizeButton.Text = '最大化'
+    $maximizeButton.AccessibleName = '最大化截图翻译结果'
+    $maximizeButton.IconKind = 'maximize'
+    $maximizeButton.BackColor = $palette.Header
+    $maximizeButton.FillColor = $palette.Header
+    $maximizeButton.HoverFillColor = $palette.Hover
+    $maximizeButton.PressedFillColor = $palette.Pressed
+    $maximizeButton.CaptionColor = $palette.Text
+    $maximizeButton.CornerRadius = 0
+    $maximizeButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - ($captionButtonWidth * 2),
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
+    $maximizeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($maximizeButton)
 
     $closeButton = [DshCapture.ResultIconButton]::new()
-    $closeButton.Text = '×'
+    $closeButton.Text = '关闭'
     $closeButton.AccessibleName = '关闭截图翻译结果'
     $closeButton.IconKind = 'close'
     $closeButton.BackColor = $palette.Header
     $closeButton.FillColor = $palette.Header
-    $closeButton.HoverFillColor = $palette.Hover
-    $closeButton.PressedFillColor = $palette.Pressed
-    $closeButton.CaptionColor = $palette.TextMuted
-    $closeButton.CornerRadius = 18
-    $closeButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 44, 4, 36, 36)
+    $closeButton.HoverFillColor = [System.Drawing.Color]::FromArgb(196, 43, 28)
+    $closeButton.PressedFillColor = [System.Drawing.Color]::FromArgb(164, 32, 20)
+    $closeButton.CaptionColor = $palette.Text
+    $closeButton.HoverCaptionColor = [System.Drawing.Color]::White
+    $closeButton.PressedCaptionColor = [System.Drawing.Color]::White
+    $closeButton.CornerRadius = 0
+    $closeButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - $captionButtonWidth,
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
     $closeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($closeButton)
 
@@ -2744,23 +3087,45 @@ function Show-ResultBubble {
     $footerDivider.BackColor = $palette.Border
     $footer.Controls.Add($footerDivider)
 
+    $settingsButton = [DshCapture.ResultIconButton]::new()
+    $settingsButton.Text = '设置'
+    $settingsButton.AccessibleName = '翻译交互设置'
+    $settingsButton.IconKind = 'gear'
+    $settingsButton.BackColor = $palette.Header
+    $settingsButton.FillColor = $palette.Header
+    $settingsButton.HoverFillColor = $palette.Hover
+    $settingsButton.PressedFillColor = $palette.Pressed
+    $settingsButton.CaptionColor = $palette.TextMuted
+    $settingsButton.CornerRadius = 9
+    $settingsButton.Bounds = [System.Drawing.Rectangle]::new(8, 11, 36, 36)
+    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+    $footer.Controls.Add($settingsButton)
+
     $statusLabel = [System.Windows.Forms.Label]::new()
     $statusLabel.Text = '正在分析选区 · · ·'
     $statusLabel.ForeColor = $palette.TextMuted
     $statusLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
     $statusLabel.AutoEllipsis = $true
     $statusLabel.AutoSize = $false
-    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(13, 7, [Math]::Max(80, $contentWidth - 138), 20)
+    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(52, 7, [Math]::Max(80, $contentWidth - 181), 20)
     $statusLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($statusLabel)
 
-    $modelLabel = [System.Windows.Forms.Label]::new()
+    $modelLabel = [DshCapture.ResultPillButton]::new()
+    $modelLabel.Name = 'ResultModelSelector'
     $modelLabel.Text = ''
-    $modelLabel.ForeColor = $palette.TextFaint
+    $modelLabel.AccessibleName = '切换截图翻译模型'
+    $modelLabel.Enabled = $false
+    $modelLabel.BackColor = $palette.Header
+    $modelLabel.FillColor = $palette.Header
+    $modelLabel.HoverFillColor = $palette.Hover
+    $modelLabel.PressedFillColor = $palette.Pressed
+    $modelLabel.CaptionColor = $palette.TextFaint
+    $modelLabel.CornerRadius = 8
+    $modelLabel.LeftAlignText = $true
     $modelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
-    $modelLabel.AutoEllipsis = $true
-    $modelLabel.AutoSize = $false
-    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(13, 28, [Math]::Max(80, $contentWidth - 138), 20)
+    $modelLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(52, 24, [Math]::Max(80, $contentWidth - 177), 25)
     $modelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($modelLabel)
 
@@ -2791,6 +3156,120 @@ function Show-ResultBubble {
     $form.Controls.Add($contentHost)
     $contentHost.BringToFront()
 
+    $minimizedPanel = [DshCapture.ResultRoundedPanel]::new()
+    $minimizedPanel.Name = 'ResultMinimizedPanel'
+    $minimizedPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $minimizedPanel.BackColor = $palette.Surface
+    $minimizedPanel.FillColor = $palette.Surface
+    $minimizedPanel.BorderColor = $palette.Border
+    $minimizedPanel.CornerRadius = 32
+    $minimizedPanel.Visible = $false
+    $form.Controls.Add($minimizedPanel)
+
+    $minimizedIconImage = $null
+    $minimizedIconPath = Join-Path $PSScriptRoot 'assets\google-translate.png'
+    if ([System.IO.File]::Exists($minimizedIconPath)) {
+        $iconStream = $null
+        $sourceIcon = $null
+        $iconGraphics = $null
+        try {
+            $iconStream = [System.IO.MemoryStream]::new(
+                [System.IO.File]::ReadAllBytes($minimizedIconPath),
+                $false
+            )
+            $sourceIcon = [System.Drawing.Image]::FromStream($iconStream)
+            $minimizedIconImage = [System.Drawing.Bitmap]::new(
+                $sourceIcon.Width,
+                $sourceIcon.Height,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
+            )
+            $iconGraphics = [System.Drawing.Graphics]::FromImage($minimizedIconImage)
+            $iconGraphics.DrawImageUnscaled($sourceIcon, 0, 0)
+            Write-Log -Message (
+                'Loaded minimized translation icon from {0}; {1}x{2}.' -f
+                $minimizedIconPath, $minimizedIconImage.Width, $minimizedIconImage.Height
+            )
+        } catch {
+            if ($null -ne $minimizedIconImage) {
+                $minimizedIconImage.Dispose()
+                $minimizedIconImage = $null
+            }
+            Write-Log -Level WARN -Message 'Unable to load the minimized translation icon.' `
+                -Exception $_.Exception
+        } finally {
+            if ($null -ne $iconGraphics) {
+                $iconGraphics.Dispose()
+            }
+            if ($null -ne $sourceIcon) {
+                $sourceIcon.Dispose()
+            }
+            if ($null -ne $iconStream) {
+                $iconStream.Dispose()
+            }
+        }
+    }
+    if ($null -eq $minimizedIconImage) {
+        $minimizedIconImage = [System.Drawing.Bitmap]::new(128, 128)
+        $fallbackGraphics = [System.Drawing.Graphics]::FromImage($minimizedIconImage)
+        try {
+            $fallbackGraphics.Clear([System.Drawing.Color]::FromArgb(66, 133, 244))
+            $fallbackFont = [System.Drawing.Font]::new(
+                'Segoe UI Semibold',
+                42,
+                [System.Drawing.FontStyle]::Regular
+            )
+            try {
+                $textSize = [System.Windows.Forms.TextRenderer]::MeasureText('文', $fallbackFont)
+                [System.Windows.Forms.TextRenderer]::DrawText(
+                    $fallbackGraphics,
+                    '文',
+                    $fallbackFont,
+                    [System.Drawing.Rectangle]::new(
+                        [int](128 - $textSize.Width) / 2,
+                        [int](128 - $textSize.Height) / 2,
+                        $textSize.Width,
+                        $textSize.Height
+                    ),
+                    [System.Drawing.Color]::White,
+                    [System.Windows.Forms.TextFormatFlags]::NoPadding
+                )
+            } finally {
+                $fallbackFont.Dispose()
+            }
+        } finally {
+            $fallbackGraphics.Dispose()
+        }
+    }
+
+    $minimizedIcon = [DshCapture.ResultImageButton]::new()
+    $minimizedIcon.Name = 'ResultMinimizedIcon'
+    $minimizedIcon.Text = '谷歌翻译图标'
+    $minimizedIcon.AccessibleName = '还原截图翻译结果'
+    $minimizedIcon.AccessibleDescription = '单击还原截图翻译窗口，右键或按 Shift+F10 查看更多操作'
+    $minimizedIcon.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $minimizedIcon.BackColor = $palette.Surface
+    $minimizedIcon.FillColor = $palette.Surface
+    $minimizedIcon.HoverFillColor = $palette.Surface
+    $minimizedIcon.PressedFillColor = $palette.Surface
+    $minimizedIcon.OutlineColor = $palette.Border
+    $minimizedIcon.CornerRadius = 32
+    $minimizedIcon.Image = $minimizedIconImage
+    $minimizedIcon.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $minimizedIcon.TabStop = $true
+    $minimizedPanel.Controls.Add($minimizedIcon)
+
+    $minimizedMenu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $minimizedMenu.ShowImageMargin = $false
+    $minimizedRestoreItem = [System.Windows.Forms.ToolStripMenuItem]::new('还原截图翻译')
+    $minimizedCloseItem = [System.Windows.Forms.ToolStripMenuItem]::new('关闭截图翻译')
+    [void]$minimizedMenu.Items.Add($minimizedRestoreItem)
+    [void]$minimizedMenu.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+    [void]$minimizedMenu.Items.Add($minimizedCloseItem)
+    $minimizedIcon.ContextMenuStrip = $minimizedMenu
+
+    $minimizedToolTip = [System.Windows.Forms.ToolTip]::new()
+    $minimizedToolTip.SetToolTip($minimizedIcon, '单击还原截图翻译 · 右键查看更多')
+
     $contentLayout = [System.Windows.Forms.TableLayoutPanel]::new()
     $contentLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
     $contentLayout.ColumnCount = 1
@@ -2809,12 +3288,12 @@ function Show-ResultBubble {
     $interactionSettingsPanel.Name = 'ResultInteractionSettings'
     $interactionSettingsPanel.AccessibleName = '翻译交互设置'
     $interactionSettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
-        [Math]::Max(8, $contentWidth - 248),
-        49,
+        8,
+        [Math]::Max(49, $form.ClientSize.Height - 207),
         240,
         142
     )
-    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $interactionSettingsPanel.BackColor = $palette.Surface
     $interactionSettingsPanel.FillColor = $palette.Surface
     $interactionSettingsPanel.BorderColor = $palette.Border
@@ -3100,8 +3579,25 @@ function Show-ResultBubble {
         HoverLookupEnabled = [bool]$script:HoverLookupEnabled
         SelectionLookupEnabled = [bool]$script:SelectionLookupEnabled
         SyncingInteractionSettings = $false
+        Header             = $header
         SettingsPanel      = $interactionSettingsPanel
         SettingsButton     = $settingsButton
+        MinimizedPanel     = $minimizedPanel
+        MinimizedIcon      = $minimizedIcon
+        MinimizedIconImage = $minimizedIconImage
+        MinimizedMenu      = $minimizedMenu
+        MinimizedRestoreItem = $minimizedRestoreItem
+        MinimizedCloseItem = $minimizedCloseItem
+        MinimizedToolTip   = $minimizedToolTip
+        IsMinimized        = $false
+        LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Normal
+        MinimizedState     = [System.Windows.Forms.FormWindowState]::Normal
+        MinimizedBounds    = [System.Drawing.Rectangle]::Empty
+        MinimizedMinimumSize = [System.Drawing.Size]::Empty
+        MinimizedMaximumSize = [System.Drawing.Size]::Empty
+        MinimizeButton     = $minimizeButton
+        MaximizeButton     = $maximizeButton
+        CloseButton        = $closeButton
         HoverToggle        = $hoverLookupToggle
         SelectionToggle    = $selectionLookupToggle
         FontScaleLabel     = $fontScaleValueLabel
@@ -3111,6 +3607,10 @@ function Show-ResultBubble {
         Footer             = $footer
         Status             = $statusLabel
         Model              = $modelLabel
+        SelectedProvider   = ''
+        SelectedModel      = ''
+        AvailableModels    = @()
+        ModelMenu          = $null
         Copy               = $copyButton
         SpeakButton        = $speakButton
         CurrentSpeechText  = ''
@@ -3130,6 +3630,7 @@ function Show-ResultBubble {
         VirtualBounds      = $virtualBounds
         SelectionBounds    = $SelectionBounds
         Layout              = $layout
+        ContentHost         = $contentHost
         ContentLayout       = $contentLayout
         SideForms           = $sideForms
         PanePanels          = $panePanels
@@ -3165,6 +3666,13 @@ function Show-ResultBubble {
             }
         }
         [void](Speak-ResultPronunciation -ResultState $state)
+    }.GetNewClosure())
+    $modelLabel.Add_Click({
+        if (-not $state.Model.Enabled -or $null -eq $state.ModelMenu) { return }
+        $state.ModelMenu.Show(
+            $state.Model,
+            [System.Drawing.Point]::new(0, $state.Model.Height)
+        )
     }.GetNewClosure())
     Set-ResultPane -ResultState $state -Kind 'translation'
     Apply-ResultInteractionSettings -ResultState $state
@@ -3256,6 +3764,125 @@ function Show-ResultBubble {
         }
     }.GetNewClosure())
 
+    $restoreFromMinimizedIcon = {
+        Restore-ResultMinimizedWindow -ResultState $state
+    }.GetNewClosure()
+    $minimizedIconDrag = @{
+        Active        = $false
+        Dragging      = $false
+        SuppressClick = $false
+        StartCursor   = [System.Drawing.Point]::Empty
+        StartLocation = [System.Drawing.Point]::Empty
+    }
+    $minimizedIcon.Add_MouseDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -ne [System.Windows.Forms.MouseButtons]::Left) {
+            return
+        }
+        $minimizedIconDrag.Active = $true
+        $minimizedIconDrag.Dragging = $false
+        $minimizedIconDrag.SuppressClick = $false
+        $minimizedIconDrag.StartCursor = [System.Windows.Forms.Cursor]::Position
+        $minimizedIconDrag.StartLocation = $form.Location
+        $sender.Capture = $true
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseMove({
+        param($sender, $eventArgs)
+        if (-not $minimizedIconDrag.Active -or
+            [System.Windows.Forms.Control]::MouseButtons -ne
+                [System.Windows.Forms.MouseButtons]::Left) {
+            return
+        }
+        $cursor = [System.Windows.Forms.Cursor]::Position
+        $dragSize = [System.Windows.Forms.SystemInformation]::DragSize
+        $distanceX = [Math]::Abs(
+            $cursor.X - $minimizedIconDrag.StartCursor.X
+        )
+        $distanceY = [Math]::Abs(
+            $cursor.Y - $minimizedIconDrag.StartCursor.Y
+        )
+        if (-not $minimizedIconDrag.Dragging -and
+            $distanceX -lt $dragSize.Width -and
+            $distanceY -lt $dragSize.Height) {
+            return
+        }
+        $minimizedIconDrag.Dragging = $true
+        $minimizedIconDrag.SuppressClick = $true
+        $newX = $minimizedIconDrag.StartLocation.X +
+            ($cursor.X - $minimizedIconDrag.StartCursor.X)
+        $newY = $minimizedIconDrag.StartLocation.Y +
+            ($cursor.Y - $minimizedIconDrag.StartCursor.Y)
+        $virtualBounds = $state.VirtualBounds
+        $newX = [Math]::Min(
+            [Math]::Max($newX, $virtualBounds.Left + 4),
+            $virtualBounds.Right - $form.Width - 4
+        )
+        $newY = [Math]::Min(
+            [Math]::Max($newY, $virtualBounds.Top + 4),
+            $virtualBounds.Bottom - $form.Height - 4
+        )
+        $form.Location = [System.Drawing.Point]::new($newX, $newY)
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseUp({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            $wasDragging = [bool]$minimizedIconDrag.Dragging
+            $minimizedIconDrag.Active = $false
+            $minimizedIconDrag.Dragging = $false
+            $sender.Capture = $false
+            if ($wasDragging) {
+                Write-Log -Message (
+                    'Result minimized icon moved for {0}; location={1}.' -f
+                    $state.Id, $form.Location
+                )
+            }
+        }
+    }.GetNewClosure())
+    $minimizedIcon.Add_Click({
+        if ($minimizedIconDrag.SuppressClick) {
+            $minimizedIconDrag.SuppressClick = $false
+            return
+        }
+        & $restoreFromMinimizedIcon
+    }.GetNewClosure())
+    $minimizedIcon.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Enter -or
+            $eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Space) {
+            $eventArgs.SuppressKeyPress = $true
+            $sender.PerformClick()
+            return
+        }
+        if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::F10 -and
+            $eventArgs.Shift) {
+            $eventArgs.SuppressKeyPress = $true
+            $state.MinimizedMenu.Show(
+                $state.MinimizedIcon,
+                [System.Drawing.Point]::new(0, $state.MinimizedIcon.Height)
+            )
+        }
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseEnter({
+        $state.MinimizedPanel.BorderColor = $palette.Primary
+        $state.MinimizedIcon.OutlineColor = $palette.Primary
+        $state.MinimizedIcon.Invalidate()
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseLeave({
+        $state.MinimizedPanel.BorderColor = $palette.Border
+        $state.MinimizedIcon.OutlineColor = $palette.Border
+        $state.MinimizedIcon.Invalidate()
+    }.GetNewClosure())
+
+    $minimizedRestoreItem.Add_Click({
+        & $restoreFromMinimizedIcon
+    }.GetNewClosure())
+
+    $minimizedCloseItem.Add_Click({
+        Write-Log -Message "Closing result $($state.Id) from its minimized window."
+        Close-ResultSideCards -ResultState $state
+        $form.Close()
+    }.GetNewClosure())
+
     $state.ResizeLogTimer.Interval = 250
     $state.ResizeLogTimer.Add_Tick({
         $state.ResizeLogTimer.Stop()
@@ -3266,7 +3893,41 @@ function Show-ResultBubble {
     }.GetNewClosure())
     $form.Add_Resize({
         param($sender, $eventArgs)
-        if ($form.IsDisposed) { return }
+        if ($form.IsDisposed -or $state.IsMinimized) { return }
+        if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
+            $state.LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Maximized
+        } elseif ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal) {
+            $state.LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+            $enterMinimizedState = {
+                Enter-ResultMinimizedState -ResultState $state
+            }.GetNewClosure()
+            try {
+                [void]$form.BeginInvoke(
+                    [System.Windows.Forms.MethodInvoker]$enterMinimizedState
+                )
+            } catch {
+                & $enterMinimizedState
+            }
+            return
+        }
+        $isMaximized = $form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized
+        $maximizeButton.Text = if ($isMaximized) { '还原' } else { '最大化' }
+        $maximizeButton.AccessibleName = if ($isMaximized) {
+            '还原截图翻译结果窗口'
+        } else {
+            '最大化截图翻译结果'
+        }
+        $maximizeButton.IconKind = if ($isMaximized) { 'restore' } else { 'maximize' }
+        $expectedPadding = if ($isMaximized) {
+            [System.Windows.Forms.Padding]::new(0)
+        } else {
+            [System.Windows.Forms.Padding]::new(7)
+        }
+        if ($form.Padding.Left -ne $expectedPadding.Left) {
+            $form.Padding = $expectedPadding
+        }
         if ($state.OriginalExpanded -and $contentLayout.ClientSize.Height -gt 250) {
             $maximumOriginalHeight = [Math]::Max(80, $contentLayout.ClientSize.Height - 190)
             if ([int]$state.OriginalHeight -gt $maximumOriginalHeight) {
@@ -3492,6 +4153,43 @@ function Show-ResultBubble {
         }
     }.GetNewClosure())
 
+    $minimizeButton.Add_Click({
+        if ($state.SettingsPanel.Visible) {
+            $state.SettingsPanel.Visible = $false
+        }
+        Write-Log -Message "Result minimize button clicked for $($state.Id)."
+        Enter-ResultMinimizedState -ResultState $state
+    }.GetNewClosure())
+
+    $maximizeButton.Add_Click({
+        if ($state.SettingsPanel.Visible) {
+            $state.SettingsPanel.Visible = $false
+        }
+        $nextState = if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
+            [System.Windows.Forms.FormWindowState]::Normal
+        } else {
+            [System.Windows.Forms.FormWindowState]::Maximized
+        }
+        Write-Log -Message "Result window state changed from $($form.WindowState) to $nextState for $($state.Id)."
+        $form.WindowState = $nextState
+    }.GetNewClosure())
+
+    $toggleMaximizedState = {
+        $maximizeButton.PerformClick()
+    }.GetNewClosure()
+    $header.Add_MouseDoubleClick({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            & $toggleMaximizedState
+        }
+    }.GetNewClosure())
+    $titleLabel.Add_MouseDoubleClick({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            & $toggleMaximizedState
+        }
+    }.GetNewClosure())
+
     $closeButton.Add_Click({
         Write-Log -Message "Result close button clicked for $($state.Id)."
         Close-ResultSideCards -ResultState $state
@@ -3526,11 +4224,41 @@ function Show-ResultBubble {
         }
     }.GetNewClosure())
 
+    $releaseMinimizedIconResources = {
+        foreach ($propertyName in @(
+            'MinimizedToolTip',
+            'MinimizedMenu',
+            'MinimizedIconImage'
+        )) {
+            $resource = $state[$propertyName]
+            if ($null -eq $resource) { continue }
+            try {
+                $resource.Dispose()
+            } catch {
+                Write-Log -Level WARN -Message (
+                    'Failed to release minimized icon resource {0} for {1}.' -f
+                    $propertyName, $state.Id
+                ) -Exception $_.Exception
+            } finally {
+                $state[$propertyName] = $null
+            }
+        }
+    }.GetNewClosure()
+    $form.Add_Disposed({
+        param($sender, $eventArgs)
+        & $releaseMinimizedIconResources
+    }.GetNewClosure())
+
     $resultPendingRegistry = $script:ResultPending
     $resultWindowRegistry = $script:ResultWindows
     $form.Add_FormClosed({
         param($sender, $eventArgs)
         try {
+            & $releaseMinimizedIconResources
+            if ($null -ne $state.ModelMenu) {
+                $state.ModelMenu.Dispose()
+                $state.ModelMenu = $null
+            }
             if ($null -ne $state.SpeechSynthesizer) {
                 try {
                     $state.SpeechSynthesizer.SpeakAsyncCancelAll()
@@ -3581,6 +4309,94 @@ function Show-ResultBubble {
         $Id, $layout.Mode, $layout.Main, $layout.Words, $layout.Grammar, $virtualBounds, $SelectionBounds
     )
     return $form
+}
+
+function Update-ResultModelSelector {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Model) { return }
+    if ($null -ne $ResultState.ModelMenu) {
+        $ResultState.ModelMenu.Dispose()
+        $ResultState.ModelMenu = $null
+    }
+    $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $menu.Tag = $ResultState
+    $menu.ShowCheckMargin = $true
+    $menu.ShowImageMargin = $false
+    $groups = @(
+        @($ResultState.AvailableModels) |
+            Where-Object {
+                $null -ne $_ -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.Provider) -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.Model)
+            } |
+            Group-Object -Property Provider
+    )
+    $modelCount = 0
+    foreach ($group in $groups) {
+        if ($menu.Items.Count -gt 0) {
+            [void]$menu.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+        }
+        $providerName = ConvertTo-SafeSingleLineText -Value $group.Group[0].ProviderName -MaximumLength 80
+        if ([string]::IsNullOrWhiteSpace($providerName)) { $providerName = [string]$group.Name }
+        $providerItem = [System.Windows.Forms.ToolStripMenuItem]::new($providerName)
+        $providerItem.Enabled = $false
+        $providerItem.Font = [System.Drawing.Font]::new(
+            'Segoe UI Semibold',
+            8.5,
+            [System.Drawing.FontStyle]::Regular
+        )
+        [void]$menu.Items.Add($providerItem)
+        foreach ($modelOption in $group.Group) {
+            $modelName = ConvertTo-SafeSingleLineText -Value $modelOption.Name -MaximumLength 120
+            if ([string]::IsNullOrWhiteSpace($modelName)) { $modelName = [string]$modelOption.Model }
+            $item = [System.Windows.Forms.ToolStripMenuItem]::new($modelName)
+            $item.Tag = [pscustomobject]@{
+                Provider = [string]$modelOption.Provider
+                Model = [string]$modelOption.Model
+                Name = $modelName
+            }
+            $item.Checked =
+                [string]$ResultState.SelectedProvider -eq [string]$modelOption.Provider -and
+                [string]$ResultState.SelectedModel -eq [string]$modelOption.Model
+            $item.ToolTipText = '{0} / {1}' -f $modelOption.Provider, $modelOption.Model
+            $item.Add_Click({
+                param($sender, $eventArgs)
+                $owner = $sender.Owner
+                $modelState = $owner.Tag
+                $choice = $sender.Tag
+                if ($null -eq $modelState -or $null -eq $choice) { return }
+                $modelState.SelectedProvider = [string]$choice.Provider
+                $modelState.SelectedModel = [string]$choice.Model
+                $modelState.Model.Text = 'Model: {0} ▾' -f [string]$choice.Name
+                foreach ($menuItem in @($owner.Items)) {
+                    if ($null -ne $menuItem.Tag) {
+                        $menuItem.Checked =
+                            [string]$menuItem.Tag.Provider -eq [string]$choice.Provider -and
+                            [string]$menuItem.Tag.Model -eq [string]$choice.Model
+                    }
+                }
+                Write-ProtocolEvent -Payload ([ordered]@{
+                    type     = 'model-settings'
+                    provider = [string]$choice.Provider
+                    model    = [string]$choice.Model
+                    name     = [string]$choice.Name
+                })
+            }.GetNewClosure())
+            [void]$menu.Items.Add($item)
+            $modelCount++
+        }
+    }
+    if ($modelCount -eq 0) {
+        $empty = [System.Windows.Forms.ToolStripMenuItem]::new('没有可切换的识图模型')
+        $empty.Enabled = $false
+        [void]$menu.Items.Add($empty)
+    }
+    $ResultState.ModelMenu = $menu
+    $ResultState.Model.ContextMenuStrip = $menu
+    $ResultState.Model.Enabled = $modelCount -gt 0
+    $ResultState.Model.AccessibleDescription =
+        if ($modelCount -gt 0) { '点击选择下一次截图使用的模型' } else { '没有可切换的识图模型' }
 }
 
 function Update-ResultBubble {
@@ -3699,12 +4515,28 @@ function Update-ResultBubble {
         }
         $state.ResultReady = $true
 
-        $model = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty -InputObject $Result -Name 'model') -MaximumLength 500
-        if (-not [string]::IsNullOrWhiteSpace($model)) {
-            $state.Model.Text = 'Model: {0}' -f $model
+        $state.SelectedProvider = [string]$view.Provider
+        $state.SelectedModel = [string]$view.Model
+        $state.AvailableModels = @($view.AvailableModels)
+        $selectedOption = @(
+            $state.AvailableModels |
+                Where-Object {
+                    [string]$_.Provider -eq [string]$state.SelectedProvider -and
+                    [string]$_.Model -eq [string]$state.SelectedModel
+                } |
+                Select-Object -First 1
+        )
+        $modelLabelText = if ($selectedOption.Count -gt 0) {
+            [string]$selectedOption[0].Name
+        } else {
+            [string]$state.SelectedModel
+        }
+        if (-not [string]::IsNullOrWhiteSpace($modelLabelText)) {
+            $state.Model.Text = 'Model: {0} ▾' -f $modelLabelText
         } else {
             $state.Model.Text = ''
         }
+        Update-ResultModelSelector -ResultState $state
         if ($isTruncated) {
             $state.Status.ForeColor = $palette.Warning
             $state.Status.Text = '已保留译文 · 详细分析达到输出上限'
@@ -3732,7 +4564,7 @@ function Update-ResultBubble {
             (([int]$view.WordEntryCount -gt 0) -or
                 ([int]$view.LookupEntryCount -gt 0) -or
                 ([int]$view.LookupSegmentCount -gt 0))
-        if ($null -ne $form -and -not $form.IsDisposed) {
+        if ($null -ne $form -and -not $form.IsDisposed -and -not $state.IsMinimized) {
             Set-ResultWindowTopMost -Form $form
             $form.Activate()
         }
@@ -3787,7 +4619,15 @@ function Update-ResultBubble {
         $state.SourceTypeBadge.FitToText()
         $state.Status.Text = '分析失败'
         $state.Status.ForeColor = $palette.Error
+        $state.SelectedProvider = ''
+        $state.SelectedModel = ''
+        $state.AvailableModels = @()
+        if ($null -ne $state.ModelMenu) {
+            $state.ModelMenu.Dispose()
+            $state.ModelMenu = $null
+        }
         $state.Model.Text = ''
+        $state.Model.Enabled = $false
         $state.ClipboardText = $display
         $state.Copy.Enabled = $true
         $state.ResultReady = $true
@@ -4069,7 +4909,13 @@ namespace DshCapture
         );
 
         [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr window, int command);
+
+        [DllImport("user32.dll")]
         public static extern bool ShowScrollBar(IntPtr window, int bar, bool show);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr window);
 
         [DllImport("user32.dll")]
         public static extern IntPtr SetCapture(IntPtr window);
@@ -4446,8 +5292,9 @@ namespace DshCapture
         private const int HTBOTTOMLEFT = 16;
         private const int HTBOTTOMRIGHT = 17;
         private const int ResizeBorderWidth = 7;
-        private const float CornerRadius = 10.0f;
+        private float cornerRadius = 10.0f;
         private Color cardBorderColor = Color.FromArgb(220, 229, 240);
+        private bool resizeEnabled = true;
 
         public ResultBubbleForm()
         {
@@ -4461,6 +5308,23 @@ namespace DshCapture
         {
             get { return cardBorderColor; }
             set { cardBorderColor = value; Invalidate(); }
+        }
+
+        public bool ResizeEnabled
+        {
+            get { return resizeEnabled; }
+            set { resizeEnabled = value; }
+        }
+
+        public float CornerRadius
+        {
+            get { return cornerRadius; }
+            set
+            {
+                cornerRadius = Math.Max(0.0f, value);
+                ApplyRoundedRegion();
+                Invalidate();
+            }
         }
 
         protected override CreateParams CreateParams
@@ -4488,7 +5352,14 @@ namespace DshCapture
         private void ApplyRoundedRegion()
         {
             if (IsDisposed || Width <= 0 || Height <= 0) return;
-            using (GraphicsPath path = CreateRoundedPath(new RectangleF(0.0f, 0.0f, Width, Height), CornerRadius))
+            if (WindowState == FormWindowState.Maximized)
+            {
+                Region previous = Region;
+                Region = null;
+                if (previous != null) previous.Dispose();
+                return;
+            }
+            using (GraphicsPath path = CreateRoundedPath(new RectangleF(0.0f, 0.0f, Width, Height), cornerRadius))
             {
                 Region previous = Region;
                 Region = new Region(path);
@@ -4532,30 +5403,34 @@ namespace DshCapture
             base.OnPaint(eventArgs);
             eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             RectangleF bounds = new RectangleF(0.75f, 0.75f, Width - 1.5f, Height - 1.5f);
-            using (GraphicsPath path = CreateRoundedPath(bounds, CornerRadius - 0.75f))
+            using (GraphicsPath path = CreateRoundedPath(bounds, Math.Max(0.5f, cornerRadius - 0.75f)))
             using (Pen border = new Pen(cardBorderColor, 1.0f))
             {
                 eventArgs.Graphics.DrawPath(border, path);
             }
 
-            using (Pen grip = new Pen(Color.FromArgb(160, cardBorderColor), 1.0f))
+            if (resizeEnabled)
             {
-                for (int offset = 2; offset <= 6; offset += 2)
+                using (Pen grip = new Pen(Color.FromArgb(160, cardBorderColor), 1.0f))
                 {
-                    eventArgs.Graphics.DrawLine(
-                        grip,
-                        Width - offset - 1,
-                        Height - 2,
-                        Width - 2,
-                        Height - offset - 1
-                    );
+                    for (int offset = 2; offset <= 6; offset += 2)
+                    {
+                        eventArgs.Graphics.DrawLine(
+                            grip,
+                            Width - offset - 1,
+                            Height - 2,
+                            Width - 2,
+                            Height - offset - 1
+                        );
+                    }
                 }
             }
         }
 
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal)
+            if (message.Msg == WM_NCHITTEST && resizeEnabled &&
+                WindowState == FormWindowState.Normal)
             {
                 int resizeHit = GetResizeHitTest(message.LParam);
                 if (resizeHit != HTCLIENT)
@@ -4685,7 +5560,10 @@ namespace DshCapture
         public Color PressedFillColor { get; set; }
         public Color OutlineColor { get; set; }
         public Color CaptionColor { get; set; }
+        public Color HoverCaptionColor { get; set; }
+        public Color PressedCaptionColor { get; set; }
         public bool ShowFocusRing { get; set; }
+        public bool LeftAlignText { get; set; }
 
         public ResultPillButton()
         {
@@ -4704,6 +5582,8 @@ namespace DshCapture
             PressedFillColor = Color.FromArgb(232, 238, 246);
             OutlineColor = Color.Transparent;
             CaptionColor = Color.FromArgb(78, 89, 104);
+            HoverCaptionColor = Color.Empty;
+            PressedCaptionColor = Color.Empty;
             ShowFocusRing = true;
             UseVisualStyleBackColor = false;
             TabStop = true;
@@ -4792,17 +5672,53 @@ namespace DshCapture
             PaintPillSurface(graphics);
 
             Color textColor = Enabled ? CaptionColor : Color.FromArgb(160, 169, 181);
+            Rectangle textBounds = LeftAlignText
+                ? new Rectangle(10, 0, Math.Max(0, Width - 20), Height)
+                : ClientRectangle;
+            TextFormatFlags textFlags =
+                (LeftAlignText ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter) |
+                TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPadding;
             TextRenderer.DrawText(
                 graphics,
                 Text,
                 Font,
-                ClientRectangle,
+                textBounds,
                 textColor,
-                TextFormatFlags.HorizontalCenter |
-                TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine |
-                TextFormatFlags.NoPadding
+                textFlags
             );
+        }
+    }
+
+    public class ResultImageButton : ResultPillButton
+    {
+        public ResultImageButton()
+        {
+            AccessibleRole = AccessibleRole.PushButton;
+            ShowFocusRing = true;
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            Graphics graphics = eventArgs.Graphics;
+            PaintPillSurface(graphics);
+            if (Image == null) return;
+
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            Rectangle destination = new Rectangle(2, 2, Math.Max(1, Width - 4), Math.Max(1, Height - 4));
+            graphics.DrawImage(Image, destination);
+
+            if (Focused && ShowFocusRing)
+            {
+                using (Pen focus = new Pen(Color.FromArgb(90, Color.Black), 2.0f))
+                {
+                    graphics.DrawEllipse(focus, 1.5f, 1.5f, Width - 4.0f, Height - 4.0f);
+                }
+            }
         }
     }
 
@@ -4823,7 +5739,11 @@ namespace DshCapture
             PaintPillSurface(graphics);
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
 
-            Color iconColor = Enabled ? CaptionColor : Color.FromArgb(160, 169, 181);
+            Color iconColor = Enabled
+                ? (pressed && PressedCaptionColor.A > 0
+                    ? PressedCaptionColor
+                    : (hovered && HoverCaptionColor.A > 0 ? HoverCaptionColor : CaptionColor))
+                : Color.FromArgb(160, 169, 181);
             float centerX = Width / 2.0f;
             float centerY = Height / 2.0f;
             using (Pen iconPen = new Pen(iconColor, 1.9f))
@@ -4906,6 +5826,53 @@ namespace DshCapture
                         hubRadius * 2.0f,
                         hubRadius * 2.0f
                     );
+                }
+                else if (string.Equals(IconKind, "minimize", StringComparison.OrdinalIgnoreCase))
+                {
+                    float halfWidth = Math.Min(Width, Height) * 0.20f;
+                    graphics.DrawLine(
+                        iconPen,
+                        centerX - halfWidth,
+                        centerY,
+                        centerX + halfWidth,
+                        centerY
+                    );
+                }
+                else if (string.Equals(IconKind, "maximize", StringComparison.OrdinalIgnoreCase))
+                {
+                    float halfSize = Math.Min(Width, Height) * 0.155f;
+                    using (Pen squarePen = new Pen(iconColor, 1.45f))
+                    {
+                        graphics.DrawRectangle(
+                            squarePen,
+                            centerX - halfSize,
+                            centerY - halfSize,
+                            halfSize * 2.0f,
+                            halfSize * 2.0f
+                        );
+                    }
+                }
+                else if (string.Equals(IconKind, "restore", StringComparison.OrdinalIgnoreCase))
+                {
+                    float halfSize = Math.Min(Width, Height) * 0.135f;
+                    float offset = halfSize * 0.72f;
+                    using (Pen squarePen = new Pen(iconColor, 1.35f))
+                    {
+                        graphics.DrawRectangle(
+                            squarePen,
+                            centerX - halfSize,
+                            centerY - halfSize,
+                            halfSize * 1.65f,
+                            halfSize * 1.65f
+                        );
+                        graphics.DrawRectangle(
+                            squarePen,
+                            centerX - halfSize + offset,
+                            centerY - halfSize + offset,
+                            halfSize * 1.65f,
+                            halfSize * 1.65f
+                        );
+                    }
                 }
                 else
                 {

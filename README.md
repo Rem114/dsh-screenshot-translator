@@ -21,8 +21,11 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 - Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.
 - Dictionary words fall back into the result view when the model returns an empty word list, without a false partial-analysis warning.
 - A speech button that uses an installed offline Windows voice and prefers the dictionary reading for the current word.
+- Recent translations open in a compact right-side drawer with the list and full result scrolling inside it.
+- Model changes in settings save immediately for the next capture.
+- The model label in the result footer opens a provider-grouped quick-switch menu for future captures.
 - Hover lookup and selection lookup controls that can work together.
-- Result font scaling from 80% to 160%, including 36×36 vector gear and close buttons.
+- Result font scaling from 80% to 160%, with a lower-left settings gear and standard minimize, maximize or restore, and close controls at the upper-right. Minimizing leaves a draggable circular Google Translate icon at the result window's original upper-left position; click it to restore the result or right-click for restore and close actions. Dragging a maximized window's title restores it under the pointer.
 - Rounded iOS-style controls, resizable result window, hidden system scrollbars, and wheel or keyboard scrolling.
 - Editable personal prompt rules while preserving the fixed JSON schema and screenshot prompt-injection guard.
 - Recent translation history stored as text without retaining screenshots.

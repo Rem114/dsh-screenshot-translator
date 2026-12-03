@@ -8,6 +8,7 @@ param(
     [string]$PreviewPath = '',
     [string]$WordPreviewPath = '',
     [string]$InteractionPreviewPath = '',
+    [string]$MinimizedPreviewPath = '',
     [string]$SmallWindowPreviewPath = ''
 )
 
@@ -156,6 +157,7 @@ public static class DshCaptureSmokeNative
     private const uint WM_GETTEXT = 0x000D;
     private const uint WM_GETTEXTLENGTH = 0x000E;
     private const uint WM_NCHITTEST = 0x0084;
+    private const uint WM_KEYDOWN = 0x0100;
     private const uint WM_LBUTTONDOWN = 0x0201;
     private const uint WM_MOUSEMOVE = 0x0200;
     private const uint WM_LBUTTONUP = 0x0202;
@@ -184,6 +186,21 @@ public static class DshCaptureSmokeNative
     public static extern bool IsWindow(IntPtr window);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsZoomed(IntPtr window);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    [DllImport("user32.dll")]
     private static extern bool IsWindowEnabled(IntPtr window);
 
     [DllImport("user32.dll")]
@@ -197,6 +214,9 @@ public static class DshCaptureSmokeNative
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool GetWindowRect(IntPtr window, out NativeRect rectangle);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetParent(IntPtr window);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(
@@ -220,6 +240,18 @@ public static class DshCaptureSmokeNative
     private static extern IntPtr SendMessageTimeout(
         IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
         uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern bool DeleteObject(IntPtr objectHandle);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool PtInRegion(IntPtr region, int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowRgn(IntPtr window, IntPtr region);
 
     private static string GetControlText(IntPtr window)
     {
@@ -256,7 +288,8 @@ public static class DshCaptureSmokeNative
         bool clicked = false;
         EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
         {
-            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            if (IsWindowVisible(child) &&
+                string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
             {
                 SendMessage(child, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
                 clicked = true;
@@ -265,6 +298,25 @@ public static class DshCaptureSmokeNative
             return true;
         }, IntPtr.Zero);
         return clicked;
+    }
+
+    public static bool SendKeyToDescendantByText(IntPtr parent, string text, int virtualKey)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (IsWindowVisible(child) &&
+                string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return false;
+        SendMessage(target, WM_KEYDOWN, new IntPtr(virtualKey), IntPtr.Zero);
+        SendMessage(target, 0x0101, new IntPtr(virtualKey), IntPtr.Zero);
+        return true;
     }
 
     public static int CountDescendantByText(IntPtr parent, string text)
@@ -410,6 +462,12 @@ public static class DshCaptureSmokeNative
 
     public static bool DragDescendantPhysicalByText(IntPtr parent, string text, int deltaY)
     {
+        return DragDescendantPhysicalByText(parent, text, deltaY, 0);
+    }
+
+    public static bool DragDescendantPhysicalByText(
+        IntPtr parent, string text, int deltaY, int extraDeltaY)
+    {
         IntPtr target = IntPtr.Zero;
         EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
         {
@@ -431,11 +489,38 @@ public static class DshCaptureSmokeNative
         Thread.Sleep(60);
         SetCursorPos(x, y + deltaY);
         Thread.Sleep(60);
+        if (extraDeltaY != 0)
+        {
+            SetCursorPos(x, y + deltaY + extraDeltaY);
+            Thread.Sleep(60);
+        }
         mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
         return true;
     }
 
     public static NativeRect GetDescendantBoundsForText(IntPtr parent, string containingText)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            string text = GetControlText(child);
+            if (IsWindowVisible(child) &&
+                text.IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        NativeRect rectangle;
+        if (target == IntPtr.Zero || !GetWindowRect(target, out rectangle))
+        {
+            return new NativeRect();
+        }
+        return rectangle;
+    }
+
+    public static NativeRect GetParentBoundsForDescendantText(IntPtr parent, string containingText)
     {
         IntPtr target = IntPtr.Zero;
         EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
@@ -449,7 +534,8 @@ public static class DshCaptureSmokeNative
             return true;
         }, IntPtr.Zero);
         NativeRect rectangle;
-        if (target == IntPtr.Zero || !GetWindowRect(target, out rectangle))
+        IntPtr targetParent = target == IntPtr.Zero ? IntPtr.Zero : GetParent(target);
+        if (targetParent == IntPtr.Zero || !GetWindowRect(targetParent, out rectangle))
         {
             return new NativeRect();
         }
@@ -511,6 +597,25 @@ public static class DshCaptureSmokeNative
         return Math.Max(0, rectangle.Bottom - rectangle.Top);
     }
 
+    public static bool IsWindowCurrentlyVisible(IntPtr window)
+    {
+        return IsWindow(window) && IsWindowVisible(window);
+    }
+
+    public static bool IsPointInWindowRegion(IntPtr window, int x, int y)
+    {
+        IntPtr region = CreateRectRgn(0, 0, 0, 0);
+        try
+        {
+            if (GetWindowRgn(window, region) <= 0) return false;
+            return PtInRegion(region, x, y);
+        }
+        finally
+        {
+            if (region != IntPtr.Zero) DeleteObject(region);
+        }
+    }
+
     public static bool IsWindowInsideVirtualScreen(IntPtr window)
     {
         NativeRect rectangle;
@@ -523,11 +628,31 @@ public static class DshCaptureSmokeNative
             && rectangle.Right <= right && rectangle.Bottom <= bottom
             && rectangle.Right > rectangle.Left && rectangle.Bottom > rectangle.Top;
     }
+
+    public static bool HasAppWindowStyle(IntPtr window)
+    {
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_APPWINDOW = 0x00040000;
+        return (GetWindowLong(window, GWL_EXSTYLE) & WS_EX_APPWINDOW) != 0;
+    }
+
+    public static bool HasTopMostStyle(IntPtr window)
+    {
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TOPMOST = 0x00000008;
+        return (GetWindowLong(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    }
 }
 '@
 
 $helperPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\lib\screenshot-capture.ps1'))
 if (-not [System.IO.File]::Exists($helperPath)) { throw "Helper not found: $helperPath" }
+$minimizedIconAsset = [System.IO.Path]::GetFullPath(
+    (Join-Path $PSScriptRoot '..\..\lib\assets\google-translate.png')
+)
+if (-not [System.IO.File]::Exists($minimizedIconAsset)) {
+    throw "Minimized translation icon not found: $minimizedIconAsset"
+}
 
 $tokens = $null
 $parseErrors = $null
@@ -575,7 +700,7 @@ $controlPath = Join-Path $stateDir 'helper-control.json'
 $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $initialHotkey = 'Ctrl+Alt+Shift+F20'
 $updatedHotkey = 'Ctrl+Alt+Shift+F21'
-$controlHotkey = 'Ctrl+Alt+Shift+Semicolon'
+$controlHotkey = 'Ctrl+Alt+Shift+F22'
 $restartHotkey = 'Ctrl+Alt+Shift+F19'
 Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'helper-config.json') -Value ([ordered]@{
     hotkey = $initialHotkey; showBubble = [bool]$ExerciseUi
@@ -677,8 +802,13 @@ try {
         }
         $summary.partialResultShown = $true
 
-        Write-Utf8JsonAtomic -Path $resultPath -Value ([ordered]@{
-            ok = $true; model = 'smoke-model'; markdown = "# 完整报告`n$translationMarker"
+        $fullResult = [ordered]@{
+            ok = $true; provider = 'smoke-provider'; model = 'smoke-model'
+            availableModels = @(
+                [ordered]@{ provider='smoke-provider'; providerName='Smoke Provider'; model='smoke-model'; name='Smoke Vision'; imageCapability='supported' },
+                [ordered]@{ provider='alternate-provider'; providerName='Alternate Provider'; model='alternate-vision'; name='Alternate Vision'; imageCapability='supported' }
+            )
+            markdown = "# 完整报告`n$translationMarker"
             structured = [ordered]@{
                 sourceLanguage = 'en'; sourceType = 'sentence'; recognizedText = $originalMarker; translationZh = $translationMarker
                 translationEn = 'The fast brown fox jumps over the lazy dog.'
@@ -694,7 +824,8 @@ try {
                 grammar = @(); collocations = @(); pitfalls = @()
                 markdown = "# 完整报告`n$translationMarker"
             }
-        })
+        }
+        Write-Utf8JsonAtomic -Path $resultPath -Value $fullResult
 
         Wait-Until -Timeout $TimeoutSeconds -Description 'unified result panes' -Condition {
             (Read-LogSafe $logPath).Contains(
@@ -733,33 +864,413 @@ try {
         if ($allText.Contains('顶部固定显示') -or $allText.Contains('可悬停或划选单词')) {
             throw 'The obsolete original-text instruction label is still visible.'
         }
-        foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部')) {
+        foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部', 'Model: Smoke Vision')) {
             if (-not $allText.Contains($label)) { throw "Unified result window is missing $label." }
         }
-        $gearBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '⚙')
-        $closeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '×')
-        $gearWidth = $gearBounds.Right - $gearBounds.Left
-        $gearHeight = $gearBounds.Bottom - $gearBounds.Top
-        $closeWidth = $closeBounds.Right - $closeBounds.Left
-        $closeHeight = $closeBounds.Bottom - $closeBounds.Top
-        $buttonGap = $closeBounds.Left - $gearBounds.Right
+        if (-not [DshCaptureSmokeNative]::IsDescendantEnabledByText(
+            $resultWindow,
+            'Model: Smoke Vision ▾'
+        )) {
+            throw 'The result model selector is not enabled despite an available model catalog.'
+        }
+        $minimizeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            '最小化'
+        )
+        $maximizeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            '最大化'
+        )
+        $closeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '关闭')
+        $settingsBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '设置')
+        $captionControls = @($minimizeBounds, $maximizeBounds, $closeBounds)
+        foreach ($captionBounds in $captionControls) {
+            $captionWidth = $captionBounds.Right - $captionBounds.Left
+            $captionHeight = $captionBounds.Bottom - $captionBounds.Top
+            if ($captionWidth -lt 24 -or $captionWidth -gt 52 -or
+                $captionHeight -lt 22 -or $captionHeight -gt 50 -or
+                [Math]::Abs($captionBounds.Top - $minimizeBounds.Top) -gt 1) {
+                throw (
+                    'Window caption button sizing failed: {0}x{1}@{2},{3}' -f
+                    $captionWidth, $captionHeight, $captionBounds.Left, $captionBounds.Top
+                )
+            }
+        }
+        $minimizeToMaximizeGap = $maximizeBounds.Left - $minimizeBounds.Right
+        $maximizeToCloseGap = $closeBounds.Left - $maximizeBounds.Right
         $closeRightMargin = $resultBounds.Right - $closeBounds.Right
-        if ($gearWidth -lt 24 -or $gearHeight -lt 24 -or
-            $closeWidth -lt 24 -or $closeHeight -lt 24 -or
-            [Math]::Abs($gearWidth - $closeWidth) -gt 1 -or
-            [Math]::Abs($gearHeight - $closeHeight) -gt 1 -or
-            [Math]::Abs($gearBounds.Top - $closeBounds.Top) -gt 1 -or
-            $buttonGap -lt 4 -or $buttonGap -gt 12 -or
-            $closeRightMargin -lt 6 -or $closeRightMargin -gt 12) {
+        $settingsLeftMargin = $settingsBounds.Left - $resultBounds.Left
+        $settingsBottomMargin = $resultBounds.Bottom - $settingsBounds.Bottom
+        if ([Math]::Abs($minimizeToMaximizeGap) -gt 1 -or
+            [Math]::Abs($maximizeToCloseGap) -gt 1 -or
+            $closeRightMargin -lt 4 -or $closeRightMargin -gt 12 -or
+            $settingsLeftMargin -lt 4 -or $settingsLeftMargin -gt 24 -or
+            $settingsBottomMargin -lt 4 -or $settingsBottomMargin -gt 30) {
             throw (
-                'Header icon alignment failed: gear={0}x{1}@{2},{3}; close={4}x{5}@{6},{7}; gap={8}; right={9}' -f
-                $gearWidth, $gearHeight, $gearBounds.Left, $gearBounds.Top,
-                $closeWidth, $closeHeight, $closeBounds.Left, $closeBounds.Top,
-                $buttonGap, $closeRightMargin
+                'Result window control placement failed: gaps={0},{1}; close right={2}; settings margins={3},{4}' -f
+                $minimizeToMaximizeGap, $maximizeToCloseGap, $closeRightMargin,
+                $settingsLeftMargin, $settingsBottomMargin
             )
         }
-        $summary.headerIcons = $true
-        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '⚙')) {
+        if (-not [DshCaptureSmokeNative]::HasAppWindowStyle($resultWindow)) {
+            throw 'The minimizable result window is not exposed in the taskbar.'
+        }
+
+        $normalBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '最大化')) {
+            throw 'Could not maximize the result window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'maximized result window' -Condition {
+            [DshCaptureSmokeNative]::IsZoomed($resultWindow)
+        }
+        $maximizedBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if (-not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
+            $resultWindow,
+            '截图翻译',
+            80,
+            48
+        )) {
+            throw 'Could not drag the maximized result window by its title.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'drag-restored result window' -Condition {
+            -not [DshCaptureSmokeNative]::IsZoomed($resultWindow)
+        }
+        $draggedBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if ([Math]::Abs($draggedBounds.Top - $maximizedBounds.Top) -lt 80 -or
+            [Math]::Abs(($draggedBounds.Right - $draggedBounds.Left) -
+                ($normalBounds.Right - $normalBounds.Left)) -gt 2 -or
+            [Math]::Abs(($draggedBounds.Bottom - $draggedBounds.Top) -
+                ($normalBounds.Bottom - $normalBounds.Top)) -gt 2) {
+            throw 'Dragging a maximized result did not restore and move it.'
+        }
+        $summary.maximizedDragRestore = $true
+
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '最大化')) {
+            throw 'Could not maximize the result window again.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'second maximized result window' -Condition {
+            [DshCaptureSmokeNative]::IsZoomed($resultWindow)
+        }
+        $minimizeFromMaximizedLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '最小化')) {
+            throw 'Could not minimize the maximized result window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'minimize from maximized state' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring(
+                [Math]::Min($minimizeFromMaximizedLogBefore, $currentLog.Length)
+            ).Contains(('Result minimized to floating window for {0}; bounds=' -f $captureId))
+        }
+        $maximizedRestoreLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::SendKeyToDescendantByText(
+            $resultWindow,
+            '谷歌翻译图标',
+            0x0D
+        )) {
+            throw 'Could not restore a minimized maximized result with Enter.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'maximized floating-window restore' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return ($currentLog.Substring(
+                [Math]::Min($maximizedRestoreLogBefore, $currentLog.Length)
+            ).Contains(('Result restored from floating window for {0}; state=' -f $captureId)) -and
+                [DshCaptureSmokeNative]::IsZoomed($resultWindow))
+        }
+        $summary.minimizeFromMaximizedRestoresMaximized = $true
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '还原')) {
+            throw 'Could not restore the maximized result window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'restored result window' -Condition {
+            -not [DshCaptureSmokeNative]::IsZoomed($resultWindow)
+        }
+        $restoredBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if ([Math]::Abs(($restoredBounds.Right - $restoredBounds.Left) -
+                ($normalBounds.Right - $normalBounds.Left)) -gt 2 -or
+            [Math]::Abs(($restoredBounds.Bottom - $restoredBounds.Top) -
+                ($normalBounds.Bottom - $normalBounds.Top)) -gt 2) {
+            throw 'The result window did not return to its original size after restoring.'
+        }
+
+        $preMinimizeBoundsContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            $preMinimizePhysicalBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        } finally {
+            if ($preMinimizeBoundsContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $preMinimizeBoundsContext
+                )
+            }
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '最小化')) {
+            throw 'Could not minimize the result window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'minimized result window' -Condition {
+            (Read-LogSafe $logPath).Contains(
+                ('Result minimized to floating window for {0}; bounds=' -f $captureId)
+            )
+        }
+        $minimizedDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+            [IntPtr]::new(-4)
+        )
+        $minimizedBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $minimizedWidth = $minimizedBounds.Right - $minimizedBounds.Left
+        $minimizedHeight = $minimizedBounds.Bottom - $minimizedBounds.Top
+        $minimizedText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        $minimizedForeground = [DshCaptureSmokeNative]::GetForegroundWindow()
+        $windowDpi = [DshCaptureSmokeNative]::GetDpiForWindow($resultWindow)
+        $windowDpiScale = [Math]::Max(1.0, [double]$windowDpi / 96.0)
+        $expectedMinimizedSize = [Math]::Max(
+            64,
+            [int][Math]::Round(64 * $windowDpiScale)
+        )
+        if (-not (Read-LogSafe $logPath).Contains('Loaded minimized translation icon from')) {
+            throw 'The bundled minimized translation icon was not loaded.'
+        }
+        $iconLockProbe = [System.IO.File]::Open(
+            $minimizedIconAsset,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::None
+        )
+        $iconLockProbe.Dispose()
+        $summary.minimizedIconUnlocked = $true
+        if ($minimizedForeground -eq $resultWindow -or
+            [Math]::Abs(
+                $minimizedBounds.Left - $preMinimizePhysicalBounds.Left
+            ) -gt 2 -or
+            [Math]::Abs(
+                $minimizedBounds.Top - $preMinimizePhysicalBounds.Top
+            ) -gt 2 -or
+            [Math]::Abs($minimizedWidth - $expectedMinimizedSize) -gt 2 -or
+            [Math]::Abs($minimizedHeight - $expectedMinimizedSize) -gt 2 -or
+            -not [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow) -or
+            -not [DshCaptureSmokeNative]::HasTopMostStyle($resultWindow) -or
+            -not [DshCaptureSmokeNative]::IsWindowInsideVirtualScreen($resultWindow) -or
+            -not $minimizedText.Contains('谷歌翻译图标')) {
+            throw (
+                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expectedPos={4},{5}; expectedSize={6}; dpi={7}; foreground=0x{8:X}; text={9}' -f
+                $minimizedBounds.Left, $minimizedBounds.Top,
+                $minimizedBounds.Right, $minimizedBounds.Bottom,
+                $preMinimizePhysicalBounds.Left, $preMinimizePhysicalBounds.Top,
+                $expectedMinimizedSize, $windowDpi,
+                $minimizedForeground.ToInt64(),
+                $minimizedText.Replace([Environment]::NewLine, ' | ')
+            )
+        }
+        $regionCornerInside = [DshCaptureSmokeNative]::IsPointInWindowRegion(
+            $resultWindow, 1, 1
+        )
+        $regionCenterInside = [DshCaptureSmokeNative]::IsPointInWindowRegion(
+            $resultWindow,
+            [int]($minimizedWidth / 2),
+            [int]($minimizedHeight / 2)
+        )
+        $regionTopInside = [DshCaptureSmokeNative]::IsPointInWindowRegion(
+            $resultWindow,
+            [int]($minimizedWidth / 2),
+            1
+        )
+        $regionShoulderInside = [DshCaptureSmokeNative]::IsPointInWindowRegion(
+            $resultWindow,
+            [int]($minimizedWidth * 0.05),
+            [int]($minimizedHeight * 0.21)
+        )
+        if ($regionCornerInside -or $regionShoulderInside -or
+            -not $regionCenterInside -or -not $regionTopInside) {
+            throw (
+                'The minimized window region is not circular: corner={0}; shoulder={1}; center={2}; top={3}.' -f
+                $regionCornerInside, $regionShoulderInside,
+                $regionCenterInside, $regionTopInside
+            )
+        }
+
+        $minimizedDragLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
+            $resultWindow,
+            '谷歌翻译图标',
+            80
+        )) {
+            throw 'Could not drag the circular minimized icon.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'minimized icon drag' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring(
+                [Math]::Min($minimizedDragLogBefore, $currentLog.Length)
+            ).Contains(('Result minimized icon moved for {0};' -f $captureId))
+        }
+        $draggedMinimizedBounds =
+            [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        if ($draggedMinimizedBounds.Top - $minimizedBounds.Top -lt 40 -or
+            [Math]::Abs(
+                ($draggedMinimizedBounds.Right - $draggedMinimizedBounds.Left) -
+                $minimizedWidth
+            ) -gt 2 -or
+            [Math]::Abs(
+                ($draggedMinimizedBounds.Bottom - $draggedMinimizedBounds.Top) -
+                $minimizedHeight
+            ) -gt 2) {
+            throw 'Dragging the circular icon moved or restored the wrong window.'
+        }
+        $summary.minimizedIconDragged = $true
+
+        $minimizedUpdateLogBefore = (Read-LogSafe $logPath).Length
+        $minimizedUpdateForegroundBefore = [DshCaptureSmokeNative]::GetForegroundWindow()
+        Start-Sleep -Milliseconds 80
+        Write-Utf8JsonAtomic -Path $resultPath -Value $fullResult
+        Wait-Until -Timeout $TimeoutSeconds -Description 'minimized background result update' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring(
+                [Math]::Min($minimizedUpdateLogBefore, $currentLog.Length)
+            ).Contains(('Result bubble updated for {0}.' -f $captureId))
+        }
+        $boundsAfterMinimizedUpdate =
+            [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $minimizedUpdateForegroundAfter = [DshCaptureSmokeNative]::GetForegroundWindow()
+        if ($minimizedUpdateForegroundAfter -ne $minimizedUpdateForegroundBefore -or
+            [Math]::Abs(
+                $boundsAfterMinimizedUpdate.Left - $draggedMinimizedBounds.Left
+            ) -gt 2 -or
+            [Math]::Abs(
+                $boundsAfterMinimizedUpdate.Top - $draggedMinimizedBounds.Top
+            ) -gt 2 -or
+            [Math]::Abs(
+                ($boundsAfterMinimizedUpdate.Right - $boundsAfterMinimizedUpdate.Left) -
+                $minimizedWidth
+            ) -gt 2 -or
+            [Math]::Abs(
+                ($boundsAfterMinimizedUpdate.Bottom - $boundsAfterMinimizedUpdate.Top) -
+                $minimizedHeight
+            ) -gt 2) {
+            throw (
+                'A background result update expanded or activated the minimized window: bounds={0},{1}-{2},{3}; expected={4}x{5}; foreground=0x{6:X}->0x{7:X}' -f
+                $boundsAfterMinimizedUpdate.Left, $boundsAfterMinimizedUpdate.Top,
+                $boundsAfterMinimizedUpdate.Right, $boundsAfterMinimizedUpdate.Bottom,
+                $minimizedWidth, $minimizedHeight,
+                $minimizedUpdateForegroundBefore.ToInt64(),
+                $minimizedUpdateForegroundAfter.ToInt64()
+            )
+        }
+        $summary.minimizedUpdateStable = $true
+        $minimizedEdgeHit = [DshCaptureSmokeNative]::SendMessageValue(
+            $resultWindow,
+            0x0084,
+            [IntPtr]::Zero,
+            [DshCaptureSmokeNative]::MakeLParam(
+                $draggedMinimizedBounds.Left + 1,
+                [int](
+                    ($draggedMinimizedBounds.Top + $draggedMinimizedBounds.Bottom) / 2
+                )
+            )
+        )
+        if ($minimizedEdgeHit -ne 1) {
+            throw "The minimized window still exposed a resize edge: hit=$minimizedEdgeHit"
+        }
+        $summary.minimizedResizeDisabled = $true
+        if ($minimizedDpiContext -ne [IntPtr]::Zero) {
+            [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                $minimizedDpiContext
+            )
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($MinimizedPreviewPath)) {
+            Start-Sleep -Milliseconds 250
+            $minimizedPreviewDpiContext =
+                [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    [IntPtr]::new(-4)
+                )
+            try {
+                $minimizedPreviewBounds =
+                    [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $minimizedPreviewWidth =
+                    $minimizedPreviewBounds.Right - $minimizedPreviewBounds.Left
+                $minimizedPreviewHeight =
+                    $minimizedPreviewBounds.Bottom - $minimizedPreviewBounds.Top
+                $minimizedFullPath = [System.IO.Path]::GetFullPath($MinimizedPreviewPath)
+                [System.IO.Directory]::CreateDirectory(
+                    [System.IO.Path]::GetDirectoryName($minimizedFullPath)
+                ) | Out-Null
+                $minimizedBitmap = New-Object System.Drawing.Bitmap(
+                    $minimizedPreviewWidth,
+                    $minimizedPreviewHeight
+                )
+                $minimizedGraphics = [System.Drawing.Graphics]::FromImage($minimizedBitmap)
+                try {
+                    $minimizedGraphics.CopyFromScreen(
+                        $minimizedPreviewBounds.Left,
+                        $minimizedPreviewBounds.Top,
+                        0,
+                        0,
+                        [System.Drawing.Size]::new(
+                            $minimizedPreviewWidth,
+                            $minimizedPreviewHeight
+                        )
+                    )
+                    $minimizedBitmap.Save(
+                        $minimizedFullPath,
+                        [System.Drawing.Imaging.ImageFormat]::Png
+                    )
+                } finally {
+                    $minimizedGraphics.Dispose()
+                    $minimizedBitmap.Dispose()
+                }
+            } finally {
+                if ($minimizedPreviewDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                        $minimizedPreviewDpiContext
+                    )
+                }
+            }
+            $summary.minimizedPreview = $minimizedFullPath
+        }
+
+        $circularRestoreLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::ClickDescendantPhysicalByText(
+            $resultWindow,
+            '谷歌翻译图标'
+        )) {
+            throw 'Could not restore the result from its circular floating window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'floating-window restore' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return ($currentLog.Substring(
+                [Math]::Min($circularRestoreLogBefore, $currentLog.Length)
+            ).Contains(('Result restored from floating window for {0}; state=' -f $captureId)) -and
+                [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow))
+        }
+        $restoredBoundsContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            $restoredFromMinimizedBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        } finally {
+            if ($restoredBoundsContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $restoredBoundsContext
+                )
+            }
+        }
+        if ([Math]::Abs(
+                $restoredFromMinimizedBounds.Left - $draggedMinimizedBounds.Left
+            ) -gt 2 -or
+            [Math]::Abs(
+                $restoredFromMinimizedBounds.Top - $draggedMinimizedBounds.Top
+            ) -gt 2 -or
+            [Math]::Abs(
+                ($restoredFromMinimizedBounds.Right - $restoredFromMinimizedBounds.Left) -
+                ($preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left)
+            ) -gt 2 -or
+            [Math]::Abs(
+                ($restoredFromMinimizedBounds.Bottom - $restoredFromMinimizedBounds.Top) -
+                ($preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top)
+            ) -gt 2) {
+            throw 'The floating window did not restore at the icon position and original size.'
+        }
+        $summary.windowCaptionControls = $true
+        $summary.floatingMinimizeWindow = $true
+
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '设置')) {
             throw 'Could not open the result interaction settings.'
         }
         Start-Sleep -Milliseconds 100
@@ -768,6 +1279,39 @@ try {
             if (-not $interactionText.Contains($label)) {
                 throw "Result interaction settings are missing $label."
             }
+        }
+        $currentResultBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $currentSettingsBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            '设置'
+        )
+        $currentStatusBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            '翻译完成'
+        )
+        $currentModelBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            'Model: Smoke Vision'
+        )
+        $currentPanelBounds = [DshCaptureSmokeNative]::GetParentBoundsForDescendantText(
+            $resultWindow,
+            '阅读交互'
+        )
+        if ($currentSettingsBounds.Right -gt $currentStatusBounds.Left -or
+            $currentSettingsBounds.Right -gt $currentModelBounds.Left -or
+            $currentPanelBounds.Left -lt $currentResultBounds.Left -or
+            $currentPanelBounds.Right -gt $currentResultBounds.Right -or
+            $currentPanelBounds.Top -lt $currentResultBounds.Top -or
+            $currentPanelBounds.Bottom -gt $currentStatusBounds.Top) {
+            throw (
+                'Footer or settings-panel geometry overlaps: settings={0},{1}-{2},{3}; status={4},{5}; model={6},{7}; panel={8},{9}-{10},{11}' -f
+                $currentSettingsBounds.Left, $currentSettingsBounds.Top,
+                $currentSettingsBounds.Right, $currentSettingsBounds.Bottom,
+                $currentStatusBounds.Left, $currentStatusBounds.Top,
+                $currentModelBounds.Left, $currentModelBounds.Top,
+                $currentPanelBounds.Left, $currentPanelBounds.Top,
+                $currentPanelBounds.Right, $currentPanelBounds.Bottom
+            )
         }
         if (-not [string]::IsNullOrWhiteSpace($InteractionPreviewPath)) {
             Start-Sleep -Milliseconds 300
@@ -851,7 +1395,7 @@ try {
         if ($restoredEvent.hoverLookup -ne $true -or $restoredEvent.selectionLookup -ne $true) {
             throw "Lookup modes did not coexist after restore: $($restoredEvent | ConvertTo-Json -Compress)"
         }
-        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '⚙')) {
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '设置')) {
             throw 'Could not close the result interaction settings.'
         }
         [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
@@ -1333,6 +1877,14 @@ try {
             throw 'Empty result did not show a localized recovery state.'
         }
         $summary.emptyResultState = $true
+
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '关闭')) {
+            throw 'Could not close the result window from its upper-right close control.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'closed result window' -Condition {
+            -not [DshCaptureSmokeNative]::IsWindow($resultWindow)
+        }
+        $summary.mainCloseButton = $true
 
         $cancelId = 'cancel-' + [Guid]::NewGuid().ToString('N')
         $overlayCountBefore = [regex]::Matches(

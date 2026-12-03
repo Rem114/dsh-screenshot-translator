@@ -155,7 +155,12 @@ the virtual screen. The frameless window supports edge and corner resizing
 through `WM_NCHITTEST`. Rich-text controls hide system scrollbars so the result
 does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrolling
 continue to work. It remains one draggable window on both wide and narrow screens.
-There are no separate word or meaning forms to manage.
+Dragging the title while maximized restores the window beneath the pointer and
+continues the move. Minimizing swaps the same window to a draggable circular
+topmost Google Translate icon at the original result-window position. Left-click
+restores the result at the icon's current position and the right-click menu
+provides restore and close actions. There are no separate word or meaning forms to
+manage.
 
 ## Control files
 
@@ -181,7 +186,9 @@ It loads the resolver functions from the helper and verifies that a Japanese
 character inside `使っている` resolves to one text element, a dictionary-backed
 negative form `使わず` takes priority over its shorter fallback segments, the
 verb stem `渡さ` wins over the kana suffix `さ`, an unsegmented Japanese fallback
-stays on one text element, and English word fallback remains unchanged.
+stays on one text element, and English word fallback remains unchanged. It also
+builds the result-window model menu and verifies that selecting another model
+emits the expected `model-settings` protocol event.
 
 Run the protocol, control-file, and restart test:
 
@@ -212,6 +219,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
 Add `-WordPreviewPath <file.png>` to capture the active word tab, including the
 rounded dictionary-source tag, before the remaining interaction checks run.
 `-ResultFontScale 160` runs the same UI checks at the maximum supported size.
+`-MinimizedPreviewPath <file.png>` captures the circular minimized icon window.
 `-SmallWindowPreviewPath <file.png>` also exercises the compact window size.
 
 `-ExerciseUi` briefly covers the desktop. It sends a synthetic drag to the real
@@ -231,10 +239,24 @@ result, and verifies through the actual child-window text that:
 - the original-text pane scrolls with the mouse wheel and its drag handle changes
   the pane height;
 - long translation and word content remain reachable with hidden scrollbars;
-- the 36×36 gear and close buttons render on the same baseline with a fixed gap
-  and right margin;
-- the result gear panel toggles hover and selection lookup independently, shows
-  both modes can coexist, and emits persisted font-scale changes;
+- the upper-right minimize, maximize, and close controls render as one aligned
+  caption group, while the settings gear sits at the lower-left edge;
+- maximize changes to a restore control and returns to the original window size;
+- dragging a maximized title bar restores the original size and moves the window;
+- minimize replaces the full result with a 64-DIP topmost circular icon window,
+  scaled with the monitor DPI at the result window's original position;
+- dragging moves the circular icon without triggering its restore click, and a
+  later click restores the full window at the icon's current position;
+- the icon window is a tabbable push-button with an accessible `谷歌翻译图标`
+  label and restores with either Enter or a physical left-click;
+- minimizing from a maximized window restores it as maximized;
+- a result-file update received while minimized leaves the icon compact and does
+  not reactivate it;
+- the minimized icon does not expose resize edges;
+- the result settings panel opens above the lower-left gear without crossing the
+  footer, and the gear does not overlap the status or model text;
+- the result settings panel toggles hover and selection lookup independently,
+  shows both modes can coexist, and emits persisted font-scale changes;
 - the result layout remains usable at 130% and 160% font sizes and at the compact
   supported window size;
 - selecting text in the top original control updates the word tab, including a
@@ -243,6 +265,8 @@ result, and verifies through the actual child-window text that:
   the dictionary entry supplied in the structured lookup data;
 - the result toolbar includes an enabled offline speech button when a word is
   available;
+- the footer model selector is enabled when the result includes a vision-model
+  catalog and displays the current model;
 - switching tabs keeps the pinned original and does not open additional windows;
 - the unified window fits inside the virtual screen on wide and narrow inputs;
 - the layout function always returns one `single` rectangle;
@@ -270,15 +294,26 @@ contents, or drag feel through synthetic input. Those remain manual checks.
    secondary window follows or jumps.
 7. Switch among **译文**, **单词释义**, and **意思拆解** several times. Confirm the
    pinned original text remains available and scroll positions do not break.
-8. Press Escape or use the × button. Confirm the unified window closes.
-9. Confirm **复制全部** copies the complete Markdown report, or the complete
-   structured plain-text report when structured Markdown is absent. Paste into a
-   plain-text editor and compare all source, translation, word, meaning,
-   collocation, and understanding-reminder sections.
-10. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
+8. Use the upper-right controls to minimize, maximize, restore, and close the
+   unified window. Confirm minimize leaves a circular Google Translate icon at the
+   result window's original upper-left position without taking keyboard focus from
+   the previous application. Drag the icon to another spot and confirm releasing
+   it does not restore the window. Confirm left-click restores it at that new
+   position and the right-click menu can restore or close it. Dragging a maximized
+   title bar restores it under the pointer, and Escape still closes the full
+   window. Repeat minimization from the taskbar while maximized.
+9. Create result windows on two monitors, minimize both, and confirm each circle
+   appears on its original monitor and can be dragged independently.
+10. Open and close the lower-left settings gear. Confirm the interaction panel
+    appears above it and remains fully inside the window at compact sizes.
+11. Confirm **复制全部** copies the complete Markdown report, or the complete
+    structured plain-text report when structured Markdown is absent. Paste into a
+    plain-text editor and compare all source, translation, word, meaning,
+    collocation, and understanding-reminder sections.
+12. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
     Confirm the new helper emits `ready` and stays running. Repeat with each sentinel
     name.
-11. Test loading, empty-result, and error-result states. Confirm status and model
+13. Test loading, empty-result, and error-result states. Confirm status and model
     text remain readable and the copy control never copies stale content.
 
 ## Verification limits

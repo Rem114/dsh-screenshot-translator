@@ -8,6 +8,14 @@
 - Capture the native WinForms double-click message directly and correct the selection after the control finishes its word-selection handling.
 - Populate the word tab from local dictionary results when the model returns no word entries, avoiding a false partial-analysis warning.
 - Add offline speech playback through installed Windows voices, preferring Japanese dictionary readings.
+- Move recent translations into a right-side drawer so the settings page stays compact.
+- Save model changes immediately from the settings page and wait for stored settings before serving status or capture requests.
+- Turn the model label in the result window into a grouped quick-switch menu for future screenshots.
+- Replace the result-window header actions with standard minimize, maximize or restore, and close controls, and move the interaction-settings gear to the lower-left footer.
+- Replace the minimized result strip with a draggable circular topmost Google Translate icon at the result window's original position; left-click restores at the icon's current position and right-click exposes restore and close actions.
+- Restore a maximized result window under the pointer when its title bar is dragged, then continue normal movement.
+- Verify the controls with the real WinForms smoke at normal and 160% font scales, including maximize-drag restore, minimize-from-maximized restore, original-position placement, circular-icon dragging, restore-at-dragged-position, background updates in the DPI-scaled icon window, region-shape checks, resize-edge suppression, footer geometry, and circular-window restoration.
+- Andy approved the real-environment test result and PR merge on 2026-12-03.
 - Retry transient Windows sharing violations when atomically replacing result files.
 - Clear stale hover lookups when the pointer leaves the pinned source text.
 

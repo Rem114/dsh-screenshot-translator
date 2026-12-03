@@ -367,6 +367,12 @@ const fetchStub = async (url, init = {}) => {
               imageCapability: "supported",
             },
             {
+              id: "vision-two",
+              name: "Vision Two",
+              image: true,
+              imageCapability: "supported",
+            },
+            {
               id: "text-one",
               name: "Text One",
               image: false,
@@ -623,13 +629,33 @@ try {
   const modelSelect = host.querySelector('select[aria-label="识图模型"]');
   assert.ok(modelSelect, "model select is missing");
   const modelOptions = modelSelect.options;
-  assert.equal(modelOptions.length, 2);
+  assert.equal(modelOptions.length, 3);
   assert.equal(modelOptions[0].value, JSON.stringify(["provider-one", "vision-one"]));
   assert.match(modelOptions[0].textContent, /支持识图/);
-  assert.equal(modelOptions[1].disabled, true);
+  assert.equal(modelOptions[1].value, JSON.stringify(["provider-one", "vision-two"]));
+  assert.equal(modelOptions[2].disabled, true);
 
-  const buttonByText = (text) => {
-    const button = host.querySelectorAll("button").find((node) => node.textContent === text);
+  modelSelect.value = JSON.stringify(["provider-one", "vision-two"]);
+  modelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  await settle();
+  assert.ok(
+    calls.some((call) => {
+      if (call.method !== "POST" || call.pathname !== `${API_BASE}/settings`) return false;
+      const body = JSON.parse(call.body);
+      return body.provider === "provider-one" && body.model === "vision-two";
+    }),
+    "changing the model did not persist immediately",
+  );
+  const restoredVision = modelSelect.options.find(
+    (option) => option.value === JSON.stringify(["provider-one", "vision-one"]),
+  );
+  assert.ok(restoredVision);
+  modelSelect.value = restoredVision.value;
+  modelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  await settle();
+
+  const buttonByText = (text, root = host) => {
+    const button = root.querySelectorAll("button").find((node) => node.textContent === text);
     assert.ok(button, `button not found: ${text}`);
     assert.equal(button.disabled, false, `button is disabled: ${text}`);
     return button;
@@ -644,12 +670,28 @@ try {
     "capture route was not called",
   );
 
-  buttonByText("查看结果").click();
+  assert.ok(host.querySelector(".dsh-sst-recent-entry"), "recent translations entry is missing");
+  assert.equal(host.textContent.includes("Example source text"), false);
+  buttonByText("打开最近翻译").click();
   await settle();
-  assert.match(host.textContent, /Opened result/);
+  const recentDrawer = document.body.querySelector(".dsh-sst-recent-drawer");
+  assert.ok(recentDrawer, "recent translations drawer is missing");
+  assert.equal(recentDrawer.hidden, false, "recent translations drawer did not open");
+  assert.match(recentDrawer.textContent, /Example source text/);
+  assert.equal(host.textContent.includes("Example source text"), false);
+  buttonByText("查看结果", recentDrawer).click();
+  await settle();
+  assert.match(recentDrawer.textContent, /Opened result/);
   assert.ok(
     calls.some((call) => call.method === "POST" && call.pathname === `${API_BASE}/open`),
     "open route was not called",
+  );
+  buttonByText("×", recentDrawer).click();
+  await settle();
+  assert.equal(recentDrawer.hidden, true, "recent translations drawer did not close");
+  assert.equal(
+    host.querySelector('button[aria-label="打开最近翻译"]')?.getAttribute("aria-expanded"),
+    "false",
   );
 
   const fileInput = host.querySelector(".dsh-sst-file");
@@ -760,6 +802,7 @@ try {
   page.componentWillUnmount();
   pageMounted = false;
   assert.equal(host.children.length, 0, "page DOM was not removed");
+  assert.equal(document.body.querySelector(".dsh-sst-recent-drawer"), null, "drawer was not removed");
   assert.equal(intervals.size, 0, "polling intervals were not cleared");
   assert.equal(localeListeners.size, 0, "locale subscription was not removed");
 
@@ -785,6 +828,7 @@ try {
           page: true,
           intervals: true,
           locale: true,
+          drawer: true,
           styles: true,
           slots: true,
         },

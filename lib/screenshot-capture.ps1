@@ -553,7 +553,14 @@ function Resize-ResultChromeForScale {
         $copyHeight = [Math]::Max(34, [int]$copyTextSize.Height + 12)
         $copyWidth = [Math]::Max(103, [int]$copyTextSize.Width + 26)
         $copyLeft = [Math]::Max(130, $contentWidth - 13 - $copyWidth)
-        $statusWidth = [Math]::Max(80, $copyLeft - 24)
+        $settingsSize = if ($null -ne $ResultState.SettingsButton -and
+            -not $ResultState.SettingsButton.IsDisposed) {
+            [Math]::Max(36, [int][Math]::Round(36 * [Math]::Min(1.25, $Factor)))
+        } else {
+            0
+        }
+        $footerTextLeft = if ($settingsSize -gt 0) { 16 + $settingsSize } else { 13 }
+        $statusWidth = [Math]::Max(80, $copyLeft - $footerTextLeft - 11)
         $statusTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
             [string]$ResultState.Status.Text,
             $ResultState.Status.Font,
@@ -571,10 +578,10 @@ function Resize-ResultChromeForScale {
         $ResultState.Footer.Height = $footerHeight
         $ResultState.Status.AutoEllipsis = $false
         $ResultState.Status.Bounds = [System.Drawing.Rectangle]::new(
-            13, $statusTop, $statusWidth, $statusHeight
+            $footerTextLeft, $statusTop, $statusWidth, $statusHeight
         )
         $ResultState.Model.Bounds = [System.Drawing.Rectangle]::new(
-            13, $statusTop + $statusHeight + 1, $statusWidth, $modelHeight
+            $footerTextLeft, $statusTop + $statusHeight + 1, $statusWidth, $modelHeight
         )
         $ResultState.Copy.Bounds = [System.Drawing.Rectangle]::new(
             $copyLeft,
@@ -582,6 +589,25 @@ function Resize-ResultChromeForScale {
             $copyWidth,
             $copyHeight
         )
+        if ($null -ne $ResultState.SettingsButton -and
+            -not $ResultState.SettingsButton.IsDisposed -and $settingsSize -gt 0) {
+            $ResultState.SettingsButton.Bounds = [System.Drawing.Rectangle]::new(
+                8,
+                [Math]::Max(0, [int](($footerHeight - $settingsSize) / 2)),
+                $settingsSize,
+                $settingsSize
+            )
+        }
+        if ($null -ne $ResultState.SettingsPanel -and
+            -not $ResultState.SettingsPanel.IsDisposed) {
+            $panelBottom = $ResultState.Footer.Top - 8
+            $ResultState.SettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
+                8,
+                [Math]::Max(49, $panelBottom - $ResultState.SettingsPanel.Height),
+                $ResultState.SettingsPanel.Width,
+                $ResultState.SettingsPanel.Height
+            )
+        }
         if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
             $baseMinimumHeight = 420
             $scaledMinimumHeight = $baseMinimumHeight +
@@ -2707,7 +2733,7 @@ function Show-ResultBubble {
     $form.Bounds = $mainBounds
     $form.TopMost = $true
     $form.CardBorderColor = $palette.Border
-    $form.ShowInTaskbar = $false
+    $form.ShowInTaskbar = $true
     $form.KeyPreview = $true
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
     $form.BackColor = $palette.Surface
@@ -2715,6 +2741,9 @@ function Show-ResultBubble {
     $form.MinimumSize = [System.Drawing.Size]::new(560, 420)
     $form.MaximumSize = [System.Drawing.Size]::new([Math]::Max(560, $virtualBounds.Width - 8), [Math]::Max(420, $virtualBounds.Height - 8))
     $contentWidth = [Math]::Max(1, $width - 14)
+    $captionButtonWidth = 46
+    $captionButtonHeight = 44
+    $captionGroupWidth = $captionButtonWidth * 3
 
     $header = [System.Windows.Forms.Panel]::new()
     $header.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -2734,7 +2763,12 @@ function Show-ResultBubble {
     $titleLabel.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9.5, [System.Drawing.FontStyle]::Regular)
     $titleLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
     $titleLabel.AutoSize = $false
-    $titleLabel.Bounds = [System.Drawing.Rectangle]::new(23, 0, [Math]::Max(88, $contentWidth - 175), 44)
+    $titleLabel.Bounds = [System.Drawing.Rectangle]::new(
+        23,
+        0,
+        [Math]::Max(88, $contentWidth - $captionGroupWidth - 132),
+        44
+    )
     $titleLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($titleLabel)
 
@@ -2745,35 +2779,66 @@ function Show-ResultBubble {
     $sourceTypeBadge.BackColor = $palette.Header
     $sourceTypeBadge.FillColor = $palette.PrimarySoft
     $sourceTypeBadge.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 8, [System.Drawing.FontStyle]::Regular)
-    $sourceTypeBadge.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 152, 10, 56, 24)
+    $sourceTypeBadge.Bounds = [System.Drawing.Rectangle]::new($contentWidth - $captionGroupWidth - 96, 10, 72, 24)
     $sourceTypeBadge.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($sourceTypeBadge)
 
-    $settingsButton = [DshCapture.ResultIconButton]::new()
-    $settingsButton.Text = '⚙'
-    $settingsButton.AccessibleName = '翻译交互设置'
-    $settingsButton.IconKind = 'gear'
-    $settingsButton.BackColor = $palette.Header
-    $settingsButton.FillColor = $palette.Header
-    $settingsButton.HoverFillColor = $palette.Hover
-    $settingsButton.PressedFillColor = $palette.Pressed
-    $settingsButton.CaptionColor = $palette.TextMuted
-    $settingsButton.CornerRadius = 18
-    $settingsButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 88, 4, 36, 36)
-    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-    $header.Controls.Add($settingsButton)
+    $minimizeButton = [DshCapture.ResultIconButton]::new()
+    $minimizeButton.Text = '最小化'
+    $minimizeButton.AccessibleName = '最小化截图翻译结果'
+    $minimizeButton.IconKind = 'minimize'
+    $minimizeButton.BackColor = $palette.Header
+    $minimizeButton.FillColor = $palette.Header
+    $minimizeButton.HoverFillColor = $palette.Hover
+    $minimizeButton.PressedFillColor = $palette.Pressed
+    $minimizeButton.CaptionColor = $palette.Text
+    $minimizeButton.CornerRadius = 0
+    $minimizeButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - $captionGroupWidth,
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
+    $minimizeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($minimizeButton)
+
+    $maximizeButton = [DshCapture.ResultIconButton]::new()
+    $maximizeButton.Text = '最大化'
+    $maximizeButton.AccessibleName = '最大化截图翻译结果'
+    $maximizeButton.IconKind = 'maximize'
+    $maximizeButton.BackColor = $palette.Header
+    $maximizeButton.FillColor = $palette.Header
+    $maximizeButton.HoverFillColor = $palette.Hover
+    $maximizeButton.PressedFillColor = $palette.Pressed
+    $maximizeButton.CaptionColor = $palette.Text
+    $maximizeButton.CornerRadius = 0
+    $maximizeButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - ($captionButtonWidth * 2),
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
+    $maximizeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($maximizeButton)
 
     $closeButton = [DshCapture.ResultIconButton]::new()
-    $closeButton.Text = '×'
+    $closeButton.Text = '关闭'
     $closeButton.AccessibleName = '关闭截图翻译结果'
     $closeButton.IconKind = 'close'
     $closeButton.BackColor = $palette.Header
     $closeButton.FillColor = $palette.Header
-    $closeButton.HoverFillColor = $palette.Hover
-    $closeButton.PressedFillColor = $palette.Pressed
-    $closeButton.CaptionColor = $palette.TextMuted
-    $closeButton.CornerRadius = 18
-    $closeButton.Bounds = [System.Drawing.Rectangle]::new($contentWidth - 44, 4, 36, 36)
+    $closeButton.HoverFillColor = [System.Drawing.Color]::FromArgb(196, 43, 28)
+    $closeButton.PressedFillColor = [System.Drawing.Color]::FromArgb(164, 32, 20)
+    $closeButton.CaptionColor = $palette.Text
+    $closeButton.HoverCaptionColor = [System.Drawing.Color]::White
+    $closeButton.PressedCaptionColor = [System.Drawing.Color]::White
+    $closeButton.CornerRadius = 0
+    $closeButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - $captionButtonWidth,
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
     $closeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($closeButton)
 
@@ -2796,13 +2861,27 @@ function Show-ResultBubble {
     $footerDivider.BackColor = $palette.Border
     $footer.Controls.Add($footerDivider)
 
+    $settingsButton = [DshCapture.ResultIconButton]::new()
+    $settingsButton.Text = '设置'
+    $settingsButton.AccessibleName = '翻译交互设置'
+    $settingsButton.IconKind = 'gear'
+    $settingsButton.BackColor = $palette.Header
+    $settingsButton.FillColor = $palette.Header
+    $settingsButton.HoverFillColor = $palette.Hover
+    $settingsButton.PressedFillColor = $palette.Pressed
+    $settingsButton.CaptionColor = $palette.TextMuted
+    $settingsButton.CornerRadius = 9
+    $settingsButton.Bounds = [System.Drawing.Rectangle]::new(8, 11, 36, 36)
+    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+    $footer.Controls.Add($settingsButton)
+
     $statusLabel = [System.Windows.Forms.Label]::new()
     $statusLabel.Text = '正在分析选区 · · ·'
     $statusLabel.ForeColor = $palette.TextMuted
     $statusLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
     $statusLabel.AutoEllipsis = $true
     $statusLabel.AutoSize = $false
-    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(13, 7, [Math]::Max(80, $contentWidth - 138), 20)
+    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(52, 7, [Math]::Max(80, $contentWidth - 181), 20)
     $statusLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($statusLabel)
 
@@ -2820,7 +2899,7 @@ function Show-ResultBubble {
     $modelLabel.LeftAlignText = $true
     $modelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
     $modelLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
-    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(9, 24, [Math]::Max(80, $contentWidth - 134), 25)
+    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(52, 24, [Math]::Max(80, $contentWidth - 177), 25)
     $modelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($modelLabel)
 
@@ -2869,12 +2948,12 @@ function Show-ResultBubble {
     $interactionSettingsPanel.Name = 'ResultInteractionSettings'
     $interactionSettingsPanel.AccessibleName = '翻译交互设置'
     $interactionSettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
-        [Math]::Max(8, $contentWidth - 248),
-        49,
+        8,
+        [Math]::Max(49, $form.ClientSize.Height - 207),
         240,
         142
     )
-    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
     $interactionSettingsPanel.BackColor = $palette.Surface
     $interactionSettingsPanel.FillColor = $palette.Surface
     $interactionSettingsPanel.BorderColor = $palette.Border
@@ -3162,6 +3241,9 @@ function Show-ResultBubble {
         SyncingInteractionSettings = $false
         SettingsPanel      = $interactionSettingsPanel
         SettingsButton     = $settingsButton
+        MinimizeButton     = $minimizeButton
+        MaximizeButton     = $maximizeButton
+        CloseButton        = $closeButton
         HoverToggle        = $hoverLookupToggle
         SelectionToggle    = $selectionLookupToggle
         FontScaleLabel     = $fontScaleValueLabel
@@ -3338,6 +3420,22 @@ function Show-ResultBubble {
     $form.Add_Resize({
         param($sender, $eventArgs)
         if ($form.IsDisposed) { return }
+        $isMaximized = $form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized
+        $maximizeButton.Text = if ($isMaximized) { '还原' } else { '最大化' }
+        $maximizeButton.AccessibleName = if ($isMaximized) {
+            '还原截图翻译结果窗口'
+        } else {
+            '最大化截图翻译结果'
+        }
+        $maximizeButton.IconKind = if ($isMaximized) { 'restore' } else { 'maximize' }
+        $expectedPadding = if ($isMaximized) {
+            [System.Windows.Forms.Padding]::new(0)
+        } else {
+            [System.Windows.Forms.Padding]::new(7)
+        }
+        if ($form.Padding.Left -ne $expectedPadding.Left) {
+            $form.Padding = $expectedPadding
+        }
         if ($state.OriginalExpanded -and $contentLayout.ClientSize.Height -gt 250) {
             $maximumOriginalHeight = [Math]::Max(80, $contentLayout.ClientSize.Height - 190)
             if ([int]$state.OriginalHeight -gt $maximumOriginalHeight) {
@@ -3560,6 +3658,43 @@ function Show-ResultBubble {
             }
         } finally {
             $pen.Dispose()
+        }
+    }.GetNewClosure())
+
+    $minimizeButton.Add_Click({
+        if ($state.SettingsPanel.Visible) {
+            $state.SettingsPanel.Visible = $false
+        }
+        Write-Log -Message "Result minimize button clicked for $($state.Id)."
+        $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+    }.GetNewClosure())
+
+    $maximizeButton.Add_Click({
+        if ($state.SettingsPanel.Visible) {
+            $state.SettingsPanel.Visible = $false
+        }
+        $nextState = if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
+            [System.Windows.Forms.FormWindowState]::Normal
+        } else {
+            [System.Windows.Forms.FormWindowState]::Maximized
+        }
+        Write-Log -Message "Result window state changed from $($form.WindowState) to $nextState for $($state.Id)."
+        $form.WindowState = $nextState
+    }.GetNewClosure())
+
+    $toggleMaximizedState = {
+        $maximizeButton.PerformClick()
+    }.GetNewClosure()
+    $header.Add_MouseDoubleClick({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            & $toggleMaximizedState
+        }
+    }.GetNewClosure())
+    $titleLabel.Add_MouseDoubleClick({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            & $toggleMaximizedState
         }
     }.GetNewClosure())
 
@@ -4675,6 +4810,13 @@ namespace DshCapture
         private void ApplyRoundedRegion()
         {
             if (IsDisposed || Width <= 0 || Height <= 0) return;
+            if (WindowState == FormWindowState.Maximized)
+            {
+                Region previous = Region;
+                Region = null;
+                if (previous != null) previous.Dispose();
+                return;
+            }
             using (GraphicsPath path = CreateRoundedPath(new RectangleF(0.0f, 0.0f, Width, Height), CornerRadius))
             {
                 Region previous = Region;
@@ -4872,6 +5014,8 @@ namespace DshCapture
         public Color PressedFillColor { get; set; }
         public Color OutlineColor { get; set; }
         public Color CaptionColor { get; set; }
+        public Color HoverCaptionColor { get; set; }
+        public Color PressedCaptionColor { get; set; }
         public bool ShowFocusRing { get; set; }
         public bool LeftAlignText { get; set; }
 
@@ -4892,6 +5036,8 @@ namespace DshCapture
             PressedFillColor = Color.FromArgb(232, 238, 246);
             OutlineColor = Color.Transparent;
             CaptionColor = Color.FromArgb(78, 89, 104);
+            HoverCaptionColor = Color.Empty;
+            PressedCaptionColor = Color.Empty;
             ShowFocusRing = true;
             UseVisualStyleBackColor = false;
             TabStop = true;
@@ -5017,7 +5163,11 @@ namespace DshCapture
             PaintPillSurface(graphics);
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
 
-            Color iconColor = Enabled ? CaptionColor : Color.FromArgb(160, 169, 181);
+            Color iconColor = Enabled
+                ? (pressed && PressedCaptionColor.A > 0
+                    ? PressedCaptionColor
+                    : (hovered && HoverCaptionColor.A > 0 ? HoverCaptionColor : CaptionColor))
+                : Color.FromArgb(160, 169, 181);
             float centerX = Width / 2.0f;
             float centerY = Height / 2.0f;
             using (Pen iconPen = new Pen(iconColor, 1.9f))
@@ -5100,6 +5250,53 @@ namespace DshCapture
                         hubRadius * 2.0f,
                         hubRadius * 2.0f
                     );
+                }
+                else if (string.Equals(IconKind, "minimize", StringComparison.OrdinalIgnoreCase))
+                {
+                    float halfWidth = Math.Min(Width, Height) * 0.20f;
+                    graphics.DrawLine(
+                        iconPen,
+                        centerX - halfWidth,
+                        centerY,
+                        centerX + halfWidth,
+                        centerY
+                    );
+                }
+                else if (string.Equals(IconKind, "maximize", StringComparison.OrdinalIgnoreCase))
+                {
+                    float halfSize = Math.Min(Width, Height) * 0.155f;
+                    using (Pen squarePen = new Pen(iconColor, 1.45f))
+                    {
+                        graphics.DrawRectangle(
+                            squarePen,
+                            centerX - halfSize,
+                            centerY - halfSize,
+                            halfSize * 2.0f,
+                            halfSize * 2.0f
+                        );
+                    }
+                }
+                else if (string.Equals(IconKind, "restore", StringComparison.OrdinalIgnoreCase))
+                {
+                    float halfSize = Math.Min(Width, Height) * 0.135f;
+                    float offset = halfSize * 0.72f;
+                    using (Pen squarePen = new Pen(iconColor, 1.35f))
+                    {
+                        graphics.DrawRectangle(
+                            squarePen,
+                            centerX - halfSize,
+                            centerY - halfSize,
+                            halfSize * 1.65f,
+                            halfSize * 1.65f
+                        );
+                        graphics.DrawRectangle(
+                            squarePen,
+                            centerX - halfSize + offset,
+                            centerY - halfSize + offset,
+                            halfSize * 1.65f,
+                            halfSize * 1.65f
+                        );
+                    }
                 }
                 else
                 {

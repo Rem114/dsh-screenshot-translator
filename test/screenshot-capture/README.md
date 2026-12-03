@@ -233,10 +233,15 @@ result, and verifies through the actual child-window text that:
 - the original-text pane scrolls with the mouse wheel and its drag handle changes
   the pane height;
 - long translation and word content remain reachable with hidden scrollbars;
-- the 36×36 gear and close buttons render on the same baseline with a fixed gap
-  and right margin;
-- the result gear panel toggles hover and selection lookup independently, shows
-  both modes can coexist, and emits persisted font-scale changes;
+- the upper-right minimize, maximize, and close controls render as one aligned
+  caption group, while the settings gear sits at the lower-left edge;
+- maximize changes to a restore control and returns to the original window size;
+- minimize produces a taskbar-visible window and restores programmatically;
+  clicking the actual taskbar entry remains a manual check;
+- the result settings panel opens above the lower-left gear without crossing the
+  footer, and the gear does not overlap the status or model text;
+- the result settings panel toggles hover and selection lookup independently,
+  shows both modes can coexist, and emits persisted font-scale changes;
 - the result layout remains usable at 130% and 160% font sizes and at the compact
   supported window size;
 - selecting text in the top original control updates the word tab, including a
@@ -274,15 +279,19 @@ contents, or drag feel through synthetic input. Those remain manual checks.
    secondary window follows or jumps.
 7. Switch among **译文**, **单词释义**, and **意思拆解** several times. Confirm the
    pinned original text remains available and scroll positions do not break.
-8. Press Escape or use the × button. Confirm the unified window closes.
-9. Confirm **复制全部** copies the complete Markdown report, or the complete
+8. Use the upper-right controls to minimize, maximize, restore, and close the
+   unified window. Confirm a minimized window can be reopened from the taskbar,
+   and that Escape still closes it.
+9. Open and close the lower-left settings gear. Confirm the interaction panel
+   appears above it and remains fully inside the window at compact sizes.
+10. Confirm **复制全部** copies the complete Markdown report, or the complete
    structured plain-text report when structured Markdown is absent. Paste into a
    plain-text editor and compare all source, translation, word, meaning,
    collocation, and understanding-reminder sections.
-10. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
+11. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
     Confirm the new helper emits `ready` and stays running. Repeat with each sentinel
     name.
-11. Test loading, empty-result, and error-result states. Confirm status and model
+12. Test loading, empty-result, and error-result states. Confirm status and model
     text remain readable and the copy control never copies stale content.
 
 ## Verification limits

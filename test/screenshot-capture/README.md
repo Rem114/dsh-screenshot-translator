@@ -217,7 +217,11 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
 ```
 
 Add `-WordPreviewPath <file.png>` to capture the active word tab, including the
-rounded dictionary-source tag, before the remaining interaction checks run.
+Yomitan-style headword hierarchy, part-of-speech tags, a rounded center-aligned
+dictionary-source pill on the same left-aligned row, numbered senses, examples,
+and model context supplement, before the remaining interaction checks run.
+`-JapaneseWordPreviewPath <file.png>` captures the Japanese lookup used to verify
+separate example and translation lines.
 `-ResultFontScale 160` runs the same UI checks at the maximum supported size.
 `-MinimizedPreviewPath <file.png>` captures the circular minimized icon window.
 `-SmallWindowPreviewPath <file.png>` also exercises the compact window size.
@@ -229,8 +233,10 @@ result, and verifies through the actual child-window text that:
 - only one top-level result window is created;
 - `recognizedText` appears in the pinned original area at the top;
 - `translationZh` and the three tab labels appear in the same window;
-- `structured.words` reaches the word tab with reading, part of speech, a rounded
-  dictionary-source tag, dictionary meanings, and model context supplement;
+- `structured.words` reaches the word tab with a Yomitan-style headword and
+  reading pair, inline part-of-speech tags, a single rounded dictionary-source
+  pill immediately after them, numbered senses, dictionary meanings, examples,
+  and model context supplement;
 - `structured.explanation` reaches the meaning tab as one coherent paragraph;
 - an English result may show comprehensible English, while a Japanese result keeps
   the meaning tab Chinese-only even if `translationEn` is present in the JSON;

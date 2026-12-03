@@ -7,6 +7,7 @@ param(
     [int]$ResultFontScale = 110,
     [string]$PreviewPath = '',
     [string]$WordPreviewPath = '',
+    [string]$JapaneseWordPreviewPath = '',
     [string]$InteractionPreviewPath = '',
     [string]$MinimizedPreviewPath = '',
     [string]$SmallWindowPreviewPath = ''
@@ -815,11 +816,20 @@ try {
                 explanation = '这句话用轻快的节奏描写一只敏捷的狐狸越过懒狗，画面感很强，并没有额外的命令或警告意味。'
                 words = @(
                     [ordered]@{
-                        word='quick'; dictionaryForm='quick'; phonetic='kwɪk'; partOfSpeech='adj.'
-                        meaningsZh=@('敏捷的；快速的'); modelMeaningsZh=@('此处形容动作轻快')
-                        definitionEn='moving fast'; dictionarySource='ECDICT'; dictionaryAttribution='MIT License'; dictionaryHeadword='quick'
+                        word='quick'; dictionaryForm='quick'; phonetic='kwɪk'; partOfSpeech='形容词 (Adjective) · 形容词'
+                        meaningsZh=@(@'
+🔈 UK/US: /kwɪk/
+① SPEED (A1)
+moving fast or doing something in a short time
+快的；迅速的；敏捷的
+• She gave him a quick glance.
+她迅速瞥了他一眼。
+• a quick learner
+学得快的人
+'@); modelMeaningsZh=@('此处形容动作轻快')
+                        definitionEn='moving fast'; dictionarySource='OALD 10'; dictionaryAttribution='Oxford University Press'; dictionaryHeadword='quick'
                     },
-                    [ordered]@{ word='lazy'; dictionaryForm='lazy'; phonetic='ˈleɪzi'; partOfSpeech='adj.'; meaningsZh=@('懒惰的'); definitionEn='not willing to work' }
+                    [ordered]@{ word='lazy'; dictionaryForm='lazy'; phonetic='ˈleɪzi'; partOfSpeech='adj.'; meaningsZh=@('懒惰的', '𠮷野家'); definitionEn='not willing to work' }
                 )
                 grammar = @(); collocations = @(); pitfalls = @()
                 markdown = "# 完整报告`n$translationMarker"
@@ -914,6 +924,53 @@ try {
         }
         if (-not [DshCaptureSmokeNative]::HasAppWindowStyle($resultWindow)) {
             throw 'The minimizable result window is not exposed in the taskbar.'
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($WordPreviewPath)) {
+            if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
+                throw 'Could not switch the unified result window to the word tab for preview.'
+            }
+            Start-Sleep -Milliseconds 300
+            $earlyWordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            if (-not $earlyWordText.Contains('quick') -or
+                -not $earlyWordText.Contains('OALD 10') -or
+                -not $earlyWordText.Contains('她迅速瞥了他一眼。')) {
+                throw ('The early word preview did not render dictionary content: ' +
+                    $earlyWordText.Replace([Environment]::NewLine, ' | '))
+            }
+            $earlyPreviewDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+            try {
+                $earlyPreviewBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $earlyPreviewWidth = $earlyPreviewBounds.Right - $earlyPreviewBounds.Left
+                $earlyPreviewHeight = $earlyPreviewBounds.Bottom - $earlyPreviewBounds.Top
+                $earlyPreviewFullPath = [System.IO.Path]::GetFullPath($WordPreviewPath)
+                [System.IO.Directory]::CreateDirectory(
+                    [System.IO.Path]::GetDirectoryName($earlyPreviewFullPath)
+                ) | Out-Null
+                $earlyPreviewBitmap = New-Object System.Drawing.Bitmap($earlyPreviewWidth, $earlyPreviewHeight)
+                $earlyPreviewGraphics = [System.Drawing.Graphics]::FromImage($earlyPreviewBitmap)
+                try {
+                    $earlyPreviewGraphics.CopyFromScreen(
+                        $earlyPreviewBounds.Left,
+                        $earlyPreviewBounds.Top,
+                        0,
+                        0,
+                        [System.Drawing.Size]::new($earlyPreviewWidth, $earlyPreviewHeight)
+                    )
+                    $earlyPreviewBitmap.Save($earlyPreviewFullPath, [System.Drawing.Imaging.ImageFormat]::Png)
+                } finally {
+                    $earlyPreviewGraphics.Dispose()
+                    $earlyPreviewBitmap.Dispose()
+                }
+            } finally {
+                if ($earlyPreviewDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($earlyPreviewDpiContext)
+                }
+            }
+            $summary.wordPreview = $earlyPreviewFullPath
+            if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '译文')) {
+                throw 'Could not return to the translation tab after the early word preview.'
+            }
         }
 
         $normalBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
@@ -1411,47 +1468,25 @@ try {
         }
         $wordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
         if (-not $wordText.Contains('quick') -or -not $wordText.Contains('kwɪk') -or
-            -not $wordText.Contains('敏捷的') -or -not $wordText.Contains('[adj.]') -or
-            -not $wordText.Contains('来源') -or
-            -not $wordText.Contains('ECDICT') -or
-            -not $wordText.Contains('模型语境补充') -or
-            $wordText.Contains('MIT License') -or
+            -not $wordText.Contains('快的') -or -not $wordText.Contains('Adjective') -or
+            -not $wordText.Contains('OALD 10') -or
+            -not $wordText.Contains('• She gave him a quick glance.') -or
+            -not $wordText.Contains('她迅速瞥了他一眼。') -or
+            -not $wordText.Contains('𠮷野家') -or
+            -not $wordText.Contains('语境补充') -or
+            $wordText.Contains('Oxford University Press') -or
+            $wordText.Contains([char]::ConvertFromUtf32(0x1F508)) -or
             $wordText.Contains('%s')) {
             throw ('Word tab did not contain correctly formatted dictionary content: ' +
                 $wordText.Replace([Environment]::NewLine, ' | '))
         }
-        if (-not [string]::IsNullOrWhiteSpace($WordPreviewPath)) {
-            Start-Sleep -Milliseconds 400
-            $wordPreviewDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
-            try {
-                $wordPreviewBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
-                $wordPreviewWidth = $wordPreviewBounds.Right - $wordPreviewBounds.Left
-                $wordPreviewHeight = $wordPreviewBounds.Bottom - $wordPreviewBounds.Top
-                $wordPreviewFullPath = [System.IO.Path]::GetFullPath($WordPreviewPath)
-                [System.IO.Directory]::CreateDirectory(
-                    [System.IO.Path]::GetDirectoryName($wordPreviewFullPath)
-                ) | Out-Null
-                $wordPreviewBitmap = New-Object System.Drawing.Bitmap($wordPreviewWidth, $wordPreviewHeight)
-                $wordPreviewGraphics = [System.Drawing.Graphics]::FromImage($wordPreviewBitmap)
-                try {
-                    $wordPreviewGraphics.CopyFromScreen(
-                        $wordPreviewBounds.Left,
-                        $wordPreviewBounds.Top,
-                        0,
-                        0,
-                        [System.Drawing.Size]::new($wordPreviewWidth, $wordPreviewHeight)
-                    )
-                    $wordPreviewBitmap.Save($wordPreviewFullPath, [System.Drawing.Imaging.ImageFormat]::Png)
-                } finally {
-                    $wordPreviewGraphics.Dispose()
-                    $wordPreviewBitmap.Dispose()
-                }
-            } finally {
-                if ($wordPreviewDpiContext -ne [IntPtr]::Zero) {
-                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($wordPreviewDpiContext)
-                }
-            }
-            $summary.wordPreview = $wordPreviewFullPath
+        $sourcePillCount = [DshCaptureSmokeNative]::CountDescendantByText($resultWindow, 'OALD 10')
+        $sourcePillBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, 'OALD 10')
+        $sourcePillWidth = $sourcePillBounds.Right - $sourcePillBounds.Left
+        $sourcePillHeight = $sourcePillBounds.Bottom - $sourcePillBounds.Top
+        if ($sourcePillCount -ne 1 -or $sourcePillWidth -lt 70 -or
+            $sourcePillHeight -lt 22) {
+            throw "Rounded dictionary-source pill is missing or invalid: count=$sourcePillCount size=${sourcePillWidth}x${sourcePillHeight}"
         }
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '意思拆解')) {
             throw 'Could not switch the unified result window to the meaning tab.'
@@ -1642,7 +1677,12 @@ try {
                     },
                     [ordered]@{
                         word='渡さ'; dictionaryForm='渡す'; phonetic='わたさ'; partOfSpeech='五段动词'
-                        meaningsZh=@('递交；交给'); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'
+                        meaningsZh=@(@'
+渡すわたす
+1〔物を相手に手渡す〕递交；交给．
+本を渡す
+把书交过去．
+'@); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'; dictionaryReading='わたす'
                     }
                 )
                 lookupSegments = @(
@@ -1660,7 +1700,12 @@ try {
                 lookupWords = @(
                     [ordered]@{
                         word='渡さ'; dictionaryForm='渡す'; phonetic='わたさ'; partOfSpeech='五段动词'
-                        meaningsZh=@('递交；交给'); dictionarySource='小学館3日中'
+                        meaningsZh=@(@'
+渡すわたす
+1〔物を相手に手渡す〕递交；交给．
+本を渡す
+把书交过去．
+'@); dictionarySource='小学館3日中'
                         dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'
                     }
                 )
@@ -1692,7 +1737,47 @@ try {
             $newLog = $currentLog.Substring([Math]::Min($japaneseSelectionLogBefore, $currentLog.Length))
             return $newLog.Contains('mode=selection; matched=True')
         }
+        $japaneseWordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if ($japaneseWordText.Contains('渡すわたす') -or
+            -not $japaneseWordText.Contains('递交；交给') -or
+            $japaneseWordText -notmatch '本を渡す\r?\n把书交过去．') {
+            throw ('Japanese word-card structure was not normalized: ' +
+                $japaneseWordText.Replace([Environment]::NewLine, ' | '))
+        }
         $summary.japaneseVerbStemSelection = $true
+        if (-not [string]::IsNullOrWhiteSpace($JapaneseWordPreviewPath)) {
+            Start-Sleep -Milliseconds 300
+            $japanesePreviewDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+            try {
+                $japanesePreviewBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $japanesePreviewWidth = $japanesePreviewBounds.Right - $japanesePreviewBounds.Left
+                $japanesePreviewHeight = $japanesePreviewBounds.Bottom - $japanesePreviewBounds.Top
+                $japanesePreviewFullPath = [System.IO.Path]::GetFullPath($JapaneseWordPreviewPath)
+                [System.IO.Directory]::CreateDirectory(
+                    [System.IO.Path]::GetDirectoryName($japanesePreviewFullPath)
+                ) | Out-Null
+                $japanesePreviewBitmap = New-Object System.Drawing.Bitmap($japanesePreviewWidth, $japanesePreviewHeight)
+                $japanesePreviewGraphics = [System.Drawing.Graphics]::FromImage($japanesePreviewBitmap)
+                try {
+                    $japanesePreviewGraphics.CopyFromScreen(
+                        $japanesePreviewBounds.Left,
+                        $japanesePreviewBounds.Top,
+                        0,
+                        0,
+                        [System.Drawing.Size]::new($japanesePreviewWidth, $japanesePreviewHeight)
+                    )
+                    $japanesePreviewBitmap.Save($japanesePreviewFullPath, [System.Drawing.Imaging.ImageFormat]::Png)
+                } finally {
+                    $japanesePreviewGraphics.Dispose()
+                    $japanesePreviewBitmap.Dispose()
+                }
+            } finally {
+                if ($japanesePreviewDpiContext -ne [IntPtr]::Zero) {
+                    [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext($japanesePreviewDpiContext)
+                }
+            }
+            $summary.japaneseWordPreview = $japanesePreviewFullPath
+        }
         [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
         $previewFirstVisibleLine = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
             $resultWindow,

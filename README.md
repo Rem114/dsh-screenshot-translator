@@ -16,6 +16,7 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 - One result window with pinned, selectable source text and three tabs: **译文**, **单词释义**, and **意思拆解**.
 - Vision OCR and translation through the DSH model catalog. No separate API key is stored by this plugin.
 - Language-aware local lookup for Yomitan and Yomitan-format dictionaries.
+- Word definitions use a Yomitan-style visual hierarchy for headwords, readings, part-of-speech and dictionary tags, numbered senses, definitions, examples, and translation provenance, with Japanese-aware system fonts. Dictionary sources use a dedicated rounded, center-aligned pill immediately after the left-aligned part-of-speech tag. Japanese examples and Chinese translations retain the source dictionary's two-line structure.
 - Built-in ECDICT English-to-Chinese dictionary, imported into SQLite on first use.
 - Japanese dictionary-form lookup and script-based language fallback.
 - Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.

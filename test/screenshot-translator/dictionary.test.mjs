@@ -85,7 +85,48 @@ function japaneseDictionaryArchive() {
       ["v5r", "partOfSpeech", 1, "Godan verb", 0],
     ]),
     "term_bank_1.json": JSON.stringify([
-      ["目", "め", "n", "", 100, ["眼睛"], 1, ""],
+      [
+        "目",
+        "め",
+        "n",
+        "",
+        100,
+        [
+          {
+            type: "structured-content",
+            content: {
+              tag: "div",
+              content: [
+                {
+                  tag: "div",
+                  content: ["眼睛"],
+                  data: { orgtag: "meaning" },
+                  lang: "zh",
+                },
+                {
+                  tag: "div",
+                  content: [
+                    {
+                      tag: "span",
+                      content: ["目を見る"],
+                      data: { previous_jae: "" },
+                    },
+                    {
+                      tag: "span",
+                      content: ["看东西．"],
+                      data: { previous_ja_cn: "" },
+                      lang: "zh",
+                    },
+                  ],
+                  data: { delimiter: "¶", orgtag: "example" },
+                },
+              ],
+            },
+          },
+        ],
+        1,
+        "",
+      ],
       [
         "瞑る",
         "つむる",
@@ -164,10 +205,11 @@ test("Yomitan lookup prefers imported Japanese definitions and keeps model meani
     ],
     "ja",
   );
-  assert.equal(enriched[0].meaningsZh[0], "眼睛");
+  assert.match(enriched[0].meaningsZh[0], /眼睛\n目を見る\n看东西．/u);
   assert.deepEqual(enriched[0].modelMeaningsZh, ["模型释义"]);
   assert.match(enriched[0].dictionarySource, /小学館/);
   assert.match(enriched[0].dictionaryAttribution, /CC BY-SA/);
+  assert.equal(enriched[0].dictionaryReading, "め");
   assert.match(enriched[1].meaningsZh[0], /闭上眼睛/);
   assert.match(enriched[1].meaningsZh[0], /合上眼睛/);
   assert.equal(enriched[2].meaningsZh[0], "他");

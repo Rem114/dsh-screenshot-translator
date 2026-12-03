@@ -361,6 +361,18 @@ function Get-CardPalette {
             Success      = [System.Drawing.Color]::FromArgb(74, 222, 128)
             Warning      = [System.Drawing.Color]::FromArgb(251, 191, 36)
             Error        = [System.Drawing.Color]::FromArgb(248, 113, 113)
+            DictionaryHeadword   = [System.Drawing.Color]::FromArgb(212, 212, 212)
+            DictionaryReading    = [System.Drawing.Color]::FromArgb(196, 196, 196)
+            DictionaryChinese    = [System.Drawing.Color]::FromArgb(212, 212, 212)
+            DictionaryExample    = [System.Drawing.Color]::FromArgb(212, 212, 212)
+            DictionarySection    = [System.Drawing.Color]::FromArgb(139, 199, 245)
+            DictionaryPattern    = [System.Drawing.Color]::FromArgb(69, 169, 164)
+            DictionaryJapaneseExample = [System.Drawing.Color]::FromArgb(134, 239, 172)
+            DictionaryJapaneseTranslation = [System.Drawing.Color]::FromArgb(147, 197, 253)
+            DictionaryPosFill    = [System.Drawing.Color]::FromArgb(86, 86, 86)
+            DictionaryPosText    = [System.Drawing.Color]::FromArgb(241, 241, 241)
+            DictionarySourceFill = [System.Drawing.Color]::FromArgb(144, 87, 173)
+            DictionarySourceText = [System.Drawing.Color]::FromArgb(241, 241, 241)
         }
     }
     return @{
@@ -379,6 +391,18 @@ function Get-CardPalette {
         Success      = [System.Drawing.Color]::FromArgb(21, 128, 61)
         Warning      = [System.Drawing.Color]::FromArgb(180, 83, 9)
         Error        = [System.Drawing.Color]::FromArgb(180, 35, 24)
+        DictionaryHeadword   = [System.Drawing.Color]::FromArgb(0, 0, 0)
+        DictionaryReading    = [System.Drawing.Color]::FromArgb(51, 51, 51)
+        DictionaryChinese    = [System.Drawing.Color]::FromArgb(0, 0, 0)
+        DictionaryExample    = [System.Drawing.Color]::FromArgb(51, 51, 51)
+        DictionarySection    = [System.Drawing.Color]::FromArgb(0, 120, 215)
+        DictionaryPattern    = [System.Drawing.Color]::FromArgb(0, 127, 122)
+        DictionaryJapaneseExample = [System.Drawing.Color]::FromArgb(36, 102, 63)
+        DictionaryJapaneseTranslation = [System.Drawing.Color]::FromArgb(37, 83, 137)
+        DictionaryPosFill    = [System.Drawing.Color]::FromArgb(86, 86, 86)
+        DictionaryPosText    = [System.Drawing.Color]::FromArgb(255, 255, 255)
+        DictionarySourceFill = [System.Drawing.Color]::FromArgb(170, 102, 204)
+        DictionarySourceText = [System.Drawing.Color]::FromArgb(255, 255, 255)
     }
 }
 
@@ -483,6 +507,7 @@ function Update-ResultRichTextScale {
             Body = $ResultState.WordBody
             Text = [string]$ResultState.WordRichText
             Kind = 'words'
+            Entries = @($ResultState.WordRenderEntries)
         },
         [pscustomobject]@{
             Body = $ResultState.MeaningBody
@@ -497,10 +522,17 @@ function Update-ResultRichTextScale {
         $visibleCharacter = [Math]::Max(0, [int]$body.GetCharIndexFromPosition(
             [System.Drawing.Point]::new(0, 0)
         ))
-        $body.Rtf = ConvertTo-SideCardRtf `
-            -Kind $definition.Kind `
-            -BodyText $definition.Text `
-            -Scale $Factor
+        if ($definition.Kind -eq 'words' -and @($definition.Entries).Count -gt 0) {
+            $body.Rtf = ConvertTo-WordCardRtf `
+                -Entries @($definition.Entries) `
+                -Scale $Factor `
+                -SourceLanguage ([string]$ResultState.SourceLanguage)
+        } else {
+            $body.Rtf = ConvertTo-SideCardRtf `
+                -Kind $definition.Kind `
+                -BodyText $definition.Text `
+                -Scale $Factor
+        }
         $body.SelectionStart = [Math]::Min($visibleCharacter, $body.TextLength)
         $body.SelectionLength = 0
         $body.ScrollToCaret()
@@ -811,6 +843,428 @@ function ConvertTo-SideCardRtf {
         [void]$builder.Append($(if ($trimmed.StartsWith('─')) { '\pard\sb80\sa80 ' } else { '\pard\sb40\sa40 ' }))
         [void]$builder.Append($escaped)
         [void]$builder.Append('\par')
+    }
+    [void]$builder.Append('}')
+    return $builder.ToString()
+}
+
+function ConvertTo-RtfColorDirective {
+    param([System.Drawing.Color]$Color)
+
+    return ('\red{0}\green{1}\blue{2}' -f $Color.R, $Color.G, $Color.B)
+}
+
+function Get-ScaledRtfHalfPoints {
+    param(
+        [int]$HalfPoints,
+        [double]$Scale,
+        [int]$Minimum = 14
+    )
+
+    $safeScale = [Math]::Min(1.6, [Math]::Max(0.8, $Scale))
+    return [Math]::Max($Minimum, [int][Math]::Round($HalfPoints * $safeScale))
+}
+
+function Get-DictionaryPartOfSpeechTags {
+    param([string]$Text)
+
+    $tags = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($part in @($Text -split '\s*·\s*')) {
+        $tag = $part.Trim()
+        if ([string]::IsNullOrWhiteSpace($tag)) { continue }
+        $key = [regex]::Replace($tag, '\s*\([^)]*\)\s*', '').Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($key)) { $key = $tag.ToLowerInvariant() }
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        [void]$tags.Add($tag)
+        if ($tags.Count -ge 4) { break }
+    }
+    return $tags.ToArray()
+}
+
+function Test-DictionaryCjkText {
+    param([string]$Text)
+
+    return $Text -match '[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]'
+}
+
+function Test-DictionarySectionLine {
+    param([string]$Text)
+
+    return $Text -match '^(?:Synonyms?|Word Origin|Verb Forms?|Phrasal Verbs?|Idioms?|Collocations?|Grammar|Usage|More Like This|Word Family|Language Bank|Extra Examples|Which Word|Thesaurus|Patterns|Homophones?)\b'
+}
+
+# Mirrors Yomitan's display structure within the RTF control: a 2em headword,
+# 0.75em reading, compact tag row, ordered senses, indented examples, and quiet
+# model context. OALD-specific Chinese emphasis follows its bundled styles.css.
+function ConvertTo-WordCardRtf {
+    param(
+        [object[]]$Entries,
+        [hashtable]$Palette = (Get-CardPalette),
+        [double]$Scale = 1.0,
+        [string]$SourceLanguage = ''
+    )
+
+    $safeEntries = @($Entries)
+    if ($safeEntries.Count -eq 0) {
+        return ConvertTo-SideCardRtf -Kind words -BodyText '没有可显示的单词释义。' `
+            -Palette $Palette -Scale $Scale
+    }
+
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('{\rtf1\ansi\ansicpg65001\deff0')
+    [void]$builder.Append('{\fonttbl{\f0 Segoe UI;}{\f1 Segoe UI Semibold;}{\f2 Yu Gothic UI;}{\f3 Microsoft YaHei UI;}}')
+    $colorEntries = @(
+        $Palette.Text,
+        $Palette.TextMuted,
+        $Palette.Primary,
+        $Palette.TextFaint,
+        $Palette.Border,
+        [System.Drawing.Color]::White,
+        $Palette.DictionaryHeadword,
+        $Palette.DictionaryReading,
+        $Palette.DictionaryPosFill,
+        $Palette.DictionaryPosText,
+        $Palette.DictionarySourceFill,
+        $Palette.DictionarySourceText,
+        $Palette.DictionaryExample,
+        $Palette.DictionaryChinese,
+        $Palette.DictionarySection,
+        $Palette.PrimarySoft,
+        $Palette.SurfaceMuted,
+        $Palette.Success,
+        $Palette.Warning,
+        $Palette.DictionaryPattern,
+        $Palette.DictionaryJapaneseExample,
+        $Palette.DictionaryJapaneseTranslation
+    )
+    $colorTokens = @($colorEntries | ForEach-Object { ConvertTo-RtfColorDirective -Color $_ })
+    [void]$builder.Append('{\colortbl ;' + ($colorTokens -join ';') + ';}')
+    [void]$builder.Append(
+        ('\viewkind4\uc1\pard\f0\fs{0}\cf1 ' -f (Get-ScaledRtfHalfPoints 18 $Scale))
+    )
+
+    $speakerIcon = [char]::ConvertFromUtf32(0x1F508)
+    $linkIcon = [char]::ConvertFromUtf32(0x1F517)
+    $variationSelector = [string][char]0xFE0F
+    $sourceAnchorRtf = ConvertTo-RtfEscapedText -Text ([string][char]0x200B)
+    $entryIndex = 0
+    foreach ($entry in $safeEntries) {
+        if ($null -eq $entry) { continue }
+        if ($entry -is [string] -or $entry -is [ValueType]) {
+            $scalar = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 600
+            if ([string]::IsNullOrWhiteSpace($scalar)) { continue }
+            if ($entryIndex -gt 0) { [void]$builder.Append('\par\par') }
+            [void]$builder.Append(
+                ('\pard\sb80\sa60\f1\fs{0}\cf3\b ' -f
+                    (Get-ScaledRtfHalfPoints 24 $Scale)) +
+                (ConvertTo-RtfEscapedText -Text $scalar) + '\b0\par'
+            )
+            $entryIndex++
+            continue
+        }
+
+        $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'Word') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($word)) {
+            $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'word') -MaximumLength 300
+        }
+        $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'Phonetic') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($phonetic)) {
+            $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'phonetic') -MaximumLength 300
+        }
+        $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'PartOfSpeech') -MaximumLength 200
+        if ([string]::IsNullOrWhiteSpace($partOfSpeech)) {
+            $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'partOfSpeech') -MaximumLength 200
+        }
+        $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty $entry 'DefinitionEn') -MaximumLength 2000
+        if ([string]::IsNullOrWhiteSpace($definitionEn)) {
+            $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty $entry 'definitionEn') -MaximumLength 2000
+        }
+        $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'DictionarySource') -MaximumLength 2000
+        if ([string]::IsNullOrWhiteSpace($dictionarySource)) {
+            $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionarySource') -MaximumLength 2000
+        }
+        $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'DictionaryHeadword') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($dictionaryHeadword)) {
+            $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryHeadword') -MaximumLength 300
+        }
+        $dictionaryReading = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'DictionaryReading') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($dictionaryReading)) {
+            $dictionaryReading = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryReading') -MaximumLength 300
+        }
+        if ([string]::IsNullOrWhiteSpace($phonetic) -and
+            -not [string]::IsNullOrWhiteSpace($dictionaryReading)) {
+            $phonetic = $dictionaryReading
+        }
+        $meanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'MeaningsZh')
+        if ($meanings.Count -eq 0) {
+            $meanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'meaningsZh')
+        }
+        $modelMeanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'ModelMeaningsZh')
+        if ($modelMeanings.Count -eq 0) {
+            $modelMeanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'modelMeaningsZh')
+        }
+        if ([string]::IsNullOrWhiteSpace($word) -and
+            [string]::IsNullOrWhiteSpace($dictionaryHeadword) -and
+            $meanings.Count -eq 0 -and [string]::IsNullOrWhiteSpace($definitionEn)) {
+            continue
+        }
+
+        if ($entryIndex -gt 0) {
+            [void]$builder.Append('\pard\sb180\sa120\brdrb\brdrs\brdrw4\brdrcf5\par')
+        }
+
+        $headword = if (-not [string]::IsNullOrWhiteSpace($dictionaryHeadword)) {
+            $dictionaryHeadword
+        } else {
+            $word
+        }
+        $headwordFont = if ($SourceLanguage -eq 'ja') { '\f2' } else { '\f1' }
+        $headwordColor = if ([string]::IsNullOrWhiteSpace($dictionarySource)) { '\cf1' } else { '\cf7' }
+        if ([string]::IsNullOrWhiteSpace($headword)) { $headword = $word }
+        [void]$builder.Append(
+            ('\pard\ri3000\sb30\sa30{0}\fs{1}{2}\b ' -f
+                $headwordFont,
+                (Get-ScaledRtfHalfPoints 38 $Scale),
+                $headwordColor) +
+            (ConvertTo-RtfEscapedText -Text $headword)
+        )
+        if (-not [string]::IsNullOrWhiteSpace($word) -and
+            $word -ne $headword) {
+            [void]$builder.Append(
+                ('\b0{0}\fs{1}\cf8  {2}  ' -f
+                    $headwordFont,
+                    (Get-ScaledRtfHalfPoints 27 $Scale),
+                    (ConvertTo-RtfEscapedText -Text '→')) +
+                (ConvertTo-RtfEscapedText -Text $word)
+            )
+        }
+        if (-not [string]::IsNullOrWhiteSpace($phonetic)) {
+            [void]$builder.Append(
+                ('\b0\f0\fs{0}\cf8  /{1}/' -f
+                    (Get-ScaledRtfHalfPoints 29 $Scale),
+                    (ConvertTo-RtfEscapedText -Text $phonetic.Trim('/')))
+            )
+        }
+        [void]$builder.Append('\b0\par')
+
+        $tags = @(Get-DictionaryPartOfSpeechTags -Text $partOfSpeech)
+        if ($tags.Count -gt 0) {
+            [void]$builder.Append(
+                ('\pard\ri3000\sb0\sa100\f0\fs{0}\cf2 ' -f
+                    (Get-ScaledRtfHalfPoints 17 $Scale))
+            )
+            foreach ($tag in $tags) {
+                [void]$builder.Append(
+                    ('\f1\fs{0}\cf10\highlight9  {1}  \cf2\highlight0   ' -f
+                        (Get-ScaledRtfHalfPoints 15 $Scale),
+                        (ConvertTo-RtfEscapedText -Text $tag))
+                )
+            }
+            if ($entryIndex -eq 0 -and
+                -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
+                [void]$builder.Append($sourceAnchorRtf)
+            }
+            [void]$builder.Append('\par')
+        } elseif ($entryIndex -eq 0 -and
+            -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
+            [void]$builder.Append(
+                ('\pard\sb0\sa40\f0\fs{0}\cf17\highlight0  {1}\par' -f
+                    (Get-ScaledRtfHalfPoints 30 $Scale),
+                    $sourceAnchorRtf)
+            )
+        }
+
+        $usesJapaneseExamplePairs = (
+            $SourceLanguage -eq 'ja' -and
+            $dictionarySource -match '小学館'
+        )
+        $japaneseExampleAwaitingTranslation = $false
+        $meaningIndex = 0
+        foreach ($meaning in $meanings) {
+            $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
+            if ([string]::IsNullOrWhiteSpace($meaningText)) { continue }
+            if ($meaningIndex -gt 0) {
+                [void]$builder.Append('\pard\sb150\sa90\brdrb\brdrs\brdrw4\brdrcf5\par')
+            }
+            $meaningLines = @($meaningText.Trim() -split '\r?\n')
+            $lineIndex = 0
+            $previousKind = 'definition'
+            foreach ($rawLine in $meaningLines) {
+                $line = ConvertTo-SafeDisplayText $rawLine
+                $line = $line.Replace($speakerIcon, '').Replace($linkIcon, '')
+                $line = $line.Replace($variationSelector, '').Trim()
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                if ($lineIndex -eq 0 -and $line -match '^(?:UK(?:/US)?|US):') {
+                    if (-not [string]::IsNullOrWhiteSpace($phonetic)) {
+                        $lineIndex++
+                        continue
+                    }
+                }
+                if ($lineIndex -eq 0 -and -not [string]::IsNullOrWhiteSpace($headword)) {
+                    $compactLookupLine = [regex]::Replace($line, '\s+', '')
+                    $dictionaryReadingForLine = if (
+                        -not [string]::IsNullOrWhiteSpace($dictionaryReading)
+                    ) {
+                        $dictionaryReading
+                    } else {
+                        $phonetic
+                    }
+                    $compactHeadwordReading = [regex]::Replace(
+                        ([string]$headword + [string]$dictionaryReadingForLine),
+                        '\s+',
+                        ''
+                    )
+                    if (-not [string]::IsNullOrWhiteSpace($compactHeadwordReading) -and
+                        $compactLookupLine -eq $compactHeadwordReading) {
+                        $lineIndex++
+                        continue
+                    }
+                }
+
+                if ($line -match '^(\d+(?:\.)?|[\u2460-\u2473])\s*(.*)$') {
+                    $senseNumber = $Matches[1]
+                    $senseLabel = $Matches[2]
+                    [void]$builder.Append(
+                        ('\pard\li40\sb110\sa35\f1\fs{0}\cf1\b {1}  \b0\f0\fs{2}\cf15 {3}\par' -f
+                            (Get-ScaledRtfHalfPoints 20 $Scale),
+                            (ConvertTo-RtfEscapedText -Text $senseNumber),
+                            (Get-ScaledRtfHalfPoints 17 $Scale),
+                            (ConvertTo-RtfEscapedText -Text $senseLabel))
+                    )
+                    $previousKind = 'sense'
+                    $japaneseExampleAwaitingTranslation = $false
+                } elseif ($line -match '^•\s*(.*)$') {
+                    $exampleText = $Matches[1].Trim()
+                    $phrase = ''
+                    if ($exampleText -match '^(\[[^\]]+\])\s*(.*)$') {
+                        $phrase = $Matches[1]
+                        $exampleText = $Matches[2]
+                    }
+                    [void]$builder.Append(
+                        ('\pard\li430\fi-220\sb30\sa15\f0\fs{0}\cf2 {1} ' -f
+                            (Get-ScaledRtfHalfPoints 19 $Scale),
+                            (ConvertTo-RtfEscapedText -Text '•'))
+                    )
+                    if (-not [string]::IsNullOrWhiteSpace($phrase)) {
+                        [void]$builder.Append(
+                            ('\f1\b\cf20  {0}  \b0\f0\cf1' -f
+                                (ConvertTo-RtfEscapedText -Text $phrase))
+                        )
+                    }
+                    [void]$builder.Append(
+                        ('\cf13 ' + (ConvertTo-RtfEscapedText -Text $exampleText) + '\par')
+                    )
+                    $previousKind = 'example'
+                } elseif (Test-DictionarySectionLine -Text $line) {
+                    [void]$builder.Append(
+                        ('\pard\li40\sb120\sa40\f1\fs{0}\cf18\b ' -f
+                            (Get-ScaledRtfHalfPoints 18 $Scale)) +
+                        (ConvertTo-RtfEscapedText -Text $line) + '\b0\par'
+                    )
+                    $previousKind = 'section'
+                } elseif ($usesJapaneseExamplePairs -and
+                    $previousKind -in @(
+                        'sense',
+                        'japanese-example',
+                        'japanese-example-translation'
+                    )) {
+                    if (-not $japaneseExampleAwaitingTranslation) {
+                        [void]$builder.Append(
+                            ('\pard\li240\sb25\sa15\f0\fs{0}\cf21 {1}\par' -f
+                                (Get-ScaledRtfHalfPoints 19 $Scale),
+                                (ConvertTo-RtfEscapedText -Text $line))
+                        )
+                        $previousKind = 'japanese-example'
+                        $japaneseExampleAwaitingTranslation = $true
+                    } else {
+                        [void]$builder.Append(
+                            ('\pard\li430\sb0\sa55\f0\fs{0}\cf22 {1}\par' -f
+                                (Get-ScaledRtfHalfPoints 19 $Scale),
+                                (ConvertTo-RtfEscapedText -Text $line))
+                        )
+                        $previousKind = 'japanese-example-translation'
+                        $japaneseExampleAwaitingTranslation = $false
+                    }
+                } elseif (Test-DictionaryCjkText -Text $line) {
+                    $isDefinitionTranslation = $previousKind -eq 'definition'
+                    $isExampleTranslation = $previousKind -eq 'example'
+                    $indent = if ($isExampleTranslation) { 430 } else { 180 }
+                    $color = if ($isExampleTranslation) { 13 } elseif ($isDefinitionTranslation) { 14 } else { 2 }
+                    $weight = if ($isDefinitionTranslation) { '\b' } else { '' }
+                    $weightReset = if ($isDefinitionTranslation) { '\b0' } else { '' }
+                    [void]$builder.Append(
+                        ('\pard\li{0}\sb0\sa30\f0\fs{1}\cf{2}{3} ' -f
+                            $indent,
+                            (Get-ScaledRtfHalfPoints 19 $Scale),
+                            $color,
+                            $weight) +
+                        (ConvertTo-RtfEscapedText -Text $line) + $weightReset + '\par'
+                    )
+                    if ($isDefinitionTranslation -or $isExampleTranslation) {
+                        $previousKind = 'translation'
+                    }
+                } else {
+                    $isMetadata = (
+                        $line.Length -le 140 -and
+                        $line -match '(?:formal|informal|often passive|British English|American English|specialist|approving|disapproving|humorous| figurative| literary)'
+                    )
+                    $color = if ($isMetadata) { 2 } else { 1 }
+                    $size = if ($isMetadata) { 17 } else { 19 }
+                    [void]$builder.Append(
+                        ('\pard\li180\sb15\sa30\f0\fs{0}\cf{1} ' -f
+                            (Get-ScaledRtfHalfPoints $size $Scale),
+                            $color) +
+                        (ConvertTo-RtfEscapedText -Text $line) + '\par'
+                    )
+                    $previousKind = if ($isMetadata) { 'metadata' } else { 'definition' }
+                }
+                $lineIndex++
+            }
+            $meaningIndex++
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($dictionarySource) -and $modelMeanings.Count -gt 0) {
+            [void]$builder.Append(
+                ('\pard\li40\sb130\sa40\f1\fs{0}\cf2\b {1}\b0\par' -f
+                    (Get-ScaledRtfHalfPoints 16 $Scale),
+                    (ConvertTo-RtfEscapedText -Text '语境补充'))
+            )
+            $modelIndex = 0
+            foreach ($modelMeaning in $modelMeanings) {
+                if ($modelIndex -ge 4) { break }
+                $modelText = Limit-DisplayText -Value $modelMeaning -MaximumLength 1000
+                if ([string]::IsNullOrWhiteSpace($modelText)) { continue }
+                [void]$builder.Append(
+                    ('\pard\li260\fi-150\sb0\sa25\f0\fs{0}\cf2 {1} {2}\par' -f
+                        (Get-ScaledRtfHalfPoints 17 $Scale),
+                        (ConvertTo-RtfEscapedText -Text '·'),
+                        (ConvertTo-RtfEscapedText -Text $modelText.Trim()))
+                )
+                $modelIndex++
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($dictionarySource) -and
+            -not [string]::IsNullOrWhiteSpace($definitionEn)) {
+            [void]$builder.Append(
+                ('\pard\li40\sb100\sa35\f1\fs{0}\cf18\b {1}\b0\par' -f
+                    (Get-ScaledRtfHalfPoints 16 $Scale),
+                    (ConvertTo-RtfEscapedText -Text '英文释义')) +
+                ('\pard\li180\sb0\sa30\f0\fs{0}\cf1 {1}\par' -f
+                    (Get-ScaledRtfHalfPoints 19 $Scale),
+                    (ConvertTo-RtfEscapedText -Text $definitionEn.Trim()))
+            )
+        }
+        $entryIndex++
+    }
+
+    if ($entryIndex -eq 0) {
+        [void]$builder.Append(
+            ('\pard\sb80\sa60\f0\fs{0}\cf2 {1}\par' -f
+                (Get-ScaledRtfHalfPoints 19 $Scale),
+                (ConvertTo-RtfEscapedText -Text '没有可显示的单词释义。'))
+        )
     }
     [void]$builder.Append('}')
     return $builder.ToString()
@@ -1694,6 +2148,7 @@ function Get-WordLookupData {
             $dictionarySource = ''
             $dictionaryAttribution = ''
             $dictionaryHeadword = ''
+            $dictionaryReading = ''
         } else {
             $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'word') -MaximumLength 300
             $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'phonetic') -MaximumLength 300
@@ -1702,6 +2157,7 @@ function Get-WordLookupData {
             $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionarySource') -MaximumLength 2000
             $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryAttribution') -MaximumLength 2000
             $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryHeadword') -MaximumLength 300
+            $dictionaryReading = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryReading') -MaximumLength 300
             $meanings = @()
             foreach ($meaning in @(Get-ResultArrayProperty $entry 'meaningsZh')) {
                 $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
@@ -1723,7 +2179,9 @@ function Get-WordLookupData {
             MeaningsZh = @($meanings); ModelMeaningsZh = @($modelMeanings)
             DefinitionEn = $definitionEn; DictionarySource = $dictionarySource
             DictionaryAttribution = $dictionaryAttribution
-            DictionaryHeadword = $dictionaryHeadword; LookupKey = $key
+            DictionaryHeadword = $dictionaryHeadword
+            DictionaryReading = $dictionaryReading
+            LookupKey = $key
         }
         [void]$items.Add($item)
         $lookup[$key] = $item
@@ -1758,49 +2216,42 @@ function Set-ResultWordSources {
         $null -eq $ResultState.WordSourceFlow) {
         return
     }
-    $sources = @(Get-WordSourceNames -Entries $Entries)
-    $ResultState.WordSources = $sources
-    $palette = Get-CardPalette
-    $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
+    $ResultState.WordSources = @(Get-WordSourceNames -Entries $Entries)
     foreach ($existingTag in @($ResultState.WordSourceFlow.Controls)) {
         if ($null -ne $existingTag -and -not $existingTag.IsDisposed) {
             $existingTag.Dispose()
         }
     }
     $ResultState.WordSourceFlow.Controls.Clear()
-    if ($sources.Count -eq 0) {
+    if ($ResultState.WordSources.Count -eq 0) {
         $ResultState.WordSourceLayout.Visible = $false
-        $ResultState.WordSourceLayout.Height = 0
         return
     }
 
-    $ResultState.WordSourceLayout.Visible = $true
-    $ResultState.WordSourceLabel.Font = [System.Drawing.Font]::new(
-        'Segoe UI',
-        [single](8.5 * $scale),
-        [System.Drawing.FontStyle]::Regular
-    )
-    $tagHeight = 0
-    foreach ($source in $sources) {
+    $palette = Get-CardPalette
+    $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
+    foreach ($source in @($ResultState.WordSources | Select-Object -First 2)) {
         $tag = [DshCapture.ResultPillTag]::new()
         $tag.Text = $source
         $tag.AccessibleName = '词典来源 {0}' -f $source
         $tag.BackColor = $palette.Surface
-        $tag.FillColor = $palette.Primary
-        $tag.ForeColor = [System.Drawing.Color]::White
+        $tag.FillColor = $palette.DictionarySourceFill
+        $tag.ForeColor = $palette.DictionarySourceText
         $tag.Font = [System.Drawing.Font]::new(
             'Segoe UI Semibold',
-            [single](8.5 * $scale),
+            [single](8 * $scale),
             [System.Drawing.FontStyle]::Regular
         )
+        $tag.Margin = [System.Windows.Forms.Padding]::new(0, 0, 6, 0)
         $tag.FitToText()
-        $tagHeight = [Math]::Max($tagHeight, [int]$tag.Height)
         $ResultState.WordSourceFlow.Controls.Add($tag)
     }
-    $ResultState.WordSourceLayout.Height = [Math]::Max(
-        30,
-        $tagHeight + [int][Math]::Round(8 * $scale)
-    )
+    $ResultState.WordSourceLayout.Visible = $true
+    $ResultState.WordSourceLayout.PerformLayout()
+    $ResultState.WordSourceLayout.BringToFront()
+    if ($null -ne $ResultState.PositionWordSourceOverlay) {
+        & $ResultState.PositionWordSourceOverlay
+    }
 }
 
 function ConvertTo-ResultLookupSegments {
@@ -2095,7 +2546,16 @@ function Update-WordLookupCard {
     if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
     $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
     $ResultState.WordRichText = $bodyText
-    $wordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $bodyText -Scale $scale
+    if ($matched) {
+        $ResultState.WordRenderEntries = @($entry)
+        $wordBody.Rtf = ConvertTo-WordCardRtf `
+            -Entries @($entry) `
+            -Scale $scale `
+            -SourceLanguage ([string]$ResultState.SourceLanguage)
+    } else {
+        $ResultState.WordRenderEntries = @()
+        $wordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $bodyText -Scale $scale
+    }
     $wordBody.SelectionStart = 0
     $wordBody.SelectionLength = 0
     $wordBody.ScrollToCaret()
@@ -3456,39 +3916,18 @@ function Show-ResultBubble {
     $wordPanel = [System.Windows.Forms.Panel]::new()
     $wordPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
     $wordPanel.BackColor = $palette.Surface
-    $wordSourceLayout = [System.Windows.Forms.TableLayoutPanel]::new()
-    $wordSourceLayout.Name = 'ResultWordSourceBar'
-    $wordSourceLayout.Dock = [System.Windows.Forms.DockStyle]::Top
-    $wordSourceLayout.Height = 0
-    $wordSourceLayout.Visible = $false
-    $wordSourceLayout.ColumnCount = 2
-    $wordSourceLayout.RowCount = 1
-    $wordSourceLayout.Padding = [System.Windows.Forms.Padding]::new(0, 2, 0, 4)
+    $wordSourceLayout = [System.Windows.Forms.FlowLayoutPanel]::new()
+    $wordSourceLayout.Name = 'ResultWordSourceTags'
+    $wordSourceLayout.AutoSize = $true
+    $wordSourceLayout.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $wordSourceLayout.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+    $wordSourceLayout.WrapContents = $false
+    $wordSourceLayout.AutoScroll = $false
     $wordSourceLayout.Margin = [System.Windows.Forms.Padding]::new(0)
-    [void]$wordSourceLayout.ColumnStyles.Add(
-        [System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::AutoSize)
-    )
-    [void]$wordSourceLayout.ColumnStyles.Add(
-        [System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100)
-    )
-    $wordSourceLabel = [System.Windows.Forms.Label]::new()
-    $wordSourceLabel.Text = '词典来源'
-    $wordSourceLabel.AccessibleName = '词典来源'
-    $wordSourceLabel.AutoSize = $true
-    $wordSourceLabel.ForeColor = $palette.TextMuted
-    $wordSourceLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8.5)
-    $wordSourceLabel.Margin = [System.Windows.Forms.Padding]::new(0, 5, 8, 0)
-    $wordSourceLayout.Controls.Add($wordSourceLabel, 0, 0)
-    $wordSourceFlow = [System.Windows.Forms.FlowLayoutPanel]::new()
-    $wordSourceFlow.Name = 'ResultWordSourceTags'
-    $wordSourceFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $wordSourceFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
-    $wordSourceFlow.WrapContents = $false
-    $wordSourceFlow.AutoScroll = $false
-    $wordSourceFlow.Margin = [System.Windows.Forms.Padding]::new(0)
-    $wordSourceFlow.Padding = [System.Windows.Forms.Padding]::new(0)
-    $wordSourceFlow.BackColor = $palette.Surface
-    $wordSourceLayout.Controls.Add($wordSourceFlow, 1, 0)
+    $wordSourceLayout.Padding = [System.Windows.Forms.Padding]::new(0)
+    $wordSourceLayout.BackColor = $palette.Surface
+    $wordSourceLayout.Visible = $false
+    $wordSourceFlow = $wordSourceLayout
     $wordPanel.Controls.Add($wordBodyText)
     $wordPanel.Controls.Add($wordSourceLayout)
     $meaningPanel = [System.Windows.Forms.Panel]::new()
@@ -3548,18 +3987,44 @@ function Show-ResultBubble {
     $wordPanel.Controls.Add($speakButton)
     $speakButton.BringToFront()
     $positionSpeakButton = {
-        $top = if ($wordSourceLayout.Visible) {
-            $wordBodyText.Top + 3
-        } else {
-            3
-        }
         $speakButton.Location = [System.Drawing.Point]::new(
             [Math]::Max(3, $wordPanel.ClientSize.Width - $speakButton.Width - 6),
-            $top
+            3
         )
     }.GetNewClosure()
-    $wordPanel.Add_Resize({ & $positionSpeakButton }.GetNewClosure())
-    $wordSourceLayout.Add_VisibleChanged({ & $positionSpeakButton }.GetNewClosure())
+    $positionWordSourceTags = {
+        if ($null -eq $wordSourceLayout -or $wordSourceLayout.IsDisposed) { return }
+        if ($wordSourceLayout.Controls.Count -eq 0) {
+            $wordSourceLayout.Visible = $false
+            return
+        }
+        $charIndex = $wordBodyText.Text.IndexOf([char]0x200B)
+        if ($charIndex -lt 0) {
+            $wordSourceLayout.Visible = $false
+            return
+        }
+        $point = $wordBodyText.GetPositionFromCharIndex($charIndex)
+        if ($point.Y -lt 0 -or
+            $point.Y -gt ($wordBodyText.ClientSize.Height - 8)) {
+            $wordSourceLayout.Visible = $false
+            return
+        }
+        $x = $point.X + 8
+        if ($x + $wordSourceLayout.Width -gt ($wordBodyText.ClientSize.Width - 8)) {
+            $x = 2
+        }
+        $wordSourceLayout.Visible = $true
+        $wordSourceLayout.Location = [System.Drawing.Point]::new($x, $point.Y + 1)
+        $wordSourceLayout.BringToFront()
+    }.GetNewClosure()
+    $wordPanel.Add_Resize({
+        & $positionSpeakButton
+        & $positionWordSourceTags
+    }.GetNewClosure())
+    $wordPanel.Add_VisibleChanged({ & $positionWordSourceTags }.GetNewClosure())
+    $wordBodyText.Add_VScroll({ & $positionWordSourceTags }.GetNewClosure())
+    $wordBodyText.Add_TextChanged({ & $positionWordSourceTags }.GetNewClosure())
+    $wordSourceLayout.Add_SizeChanged({ & $positionWordSourceTags }.GetNewClosure())
     & $positionSpeakButton
 
     $sideForms = New-Object System.Collections.Generic.List[System.Windows.Forms.Form]
@@ -3621,9 +4086,9 @@ function Show-ResultBubble {
         WordRichText       = ''
         MeaningRichText    = ''
         WordSourceLayout   = $wordSourceLayout
-        WordSourceLabel    = $wordSourceLabel
         WordSourceFlow     = $wordSourceFlow
         WordSources        = @()
+        PositionWordSourceOverlay = $positionWordSourceTags
         Form               = $form
         ResultReady        = $false
         ClipboardText      = ''
@@ -3638,6 +4103,7 @@ function Show-ResultBubble {
         ActivePane          = 'translation'
         WordCard            = $null
         WordEntries         = @()
+        WordRenderEntries   = @()
         LookupSegments      = @()
         SourceLanguage      = 'unknown'
         WordLookup          = @{}
@@ -4432,6 +4898,7 @@ function Update-ResultBubble {
         $state.PendingDoubleClickSegment = $null
         $state.WordLookup = $view.WordLookup
         $state.WordEntries = @($view.WordEntries)
+        $state.WordRenderEntries = @($view.WordEntries)
         $state.LookupSegments = @($view.LookupSegments)
         $state.SourceLanguage = [string]$view.SourceLanguage
         $state.CurrentSpeechText = ''
@@ -4467,8 +4934,10 @@ function Update-ResultBubble {
             if (-not [string]::IsNullOrWhiteSpace($withoutSourceLabels)) {
                 $state.WordRichText = $withoutSourceLabels
             }
-            $state.WordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $state.WordRichText `
-                -Scale ([Math]::Max(0.8, [Math]::Min(1.6, [int]$state.FontScale / 100.0)))
+            $state.WordBody.Rtf = ConvertTo-WordCardRtf `
+                -Entries @($state.WordRenderEntries) `
+                -Scale ([Math]::Max(0.8, [Math]::Min(1.6, [int]$state.FontScale / 100.0))) `
+                -SourceLanguage ([string]$state.SourceLanguage)
         } elseif (-not [string]::IsNullOrWhiteSpace($wordWarning)) {
             $state.WordBody.Text = '没有生成可显示的词义。' + [Environment]::NewLine + [Environment]::NewLine + $wordWarning
         } elseif ($isPartial) {
@@ -4600,6 +5069,8 @@ function Update-ResultBubble {
         $display = '分析失败。' + [Environment]::NewLine + [Environment]::NewLine + $errorText.Trim()
         $state.WordRichText = ''
         $state.MeaningRichText = ''
+        $state.WordEntries = @()
+        $state.WordRenderEntries = @()
         $state.WordBody.Text = '没有可用的单词释义。'
         $state.MeaningBody.Text = '没有可用的意思拆解。'
         Set-ResultWordSources -ResultState $state -Entries @()

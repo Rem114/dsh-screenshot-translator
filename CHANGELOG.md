@@ -12,7 +12,9 @@
 - Save model changes immediately from the settings page and wait for stored settings before serving status or capture requests.
 - Turn the model label in the result window into a grouped quick-switch menu for future screenshots.
 - Replace the result-window header actions with standard minimize, maximize or restore, and close controls, and move the interaction-settings gear to the lower-left footer.
-- Verify the new controls with the real WinForms smoke at normal and 160% font scales, including maximize/restore, footer geometry, and minimize with programmatic restore.
+- Keep a compact topmost restore strip on screen when the result window is minimized.
+- Restore a maximized result window under the pointer when its title bar is dragged, then continue normal movement.
+- Verify the controls with the real WinForms smoke at normal and 160% font scales, including maximize-drag restore, minimize-from-maximized restore, background updates in the compact window, resize-edge suppression, footer geometry, and compact-window restoration.
 - Retry transient Windows sharing violations when atomically replacing result files.
 - Clear stale hover lookups when the pointer leaves the pinned source text.
 

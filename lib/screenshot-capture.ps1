@@ -511,6 +511,9 @@ function Resize-ResultChromeForScale {
     param([hashtable]$ResultState, [double]$Factor)
 
     if ($null -eq $ResultState) { return }
+    if ($ResultState.ContainsKey('IsMinimized') -and $ResultState.IsMinimized) {
+        return
+    }
     $contentWidth = if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
         [Math]::Max(1, $ResultState.Form.ClientSize.Width - 14)
     } else {
@@ -1570,9 +1573,10 @@ function Add-CardDragBehavior {
     )
 
     $drag = @{
-        Active       = $false
-        StartCursor  = [System.Drawing.Point]::Empty
-        StartLocation = [System.Drawing.Point]::Empty
+        Active               = $false
+        RestoreFromMaximized = $false
+        StartCursor          = [System.Drawing.Point]::Empty
+        StartLocation        = [System.Drawing.Point]::Empty
     }
 
     foreach ($control in @($DragControls)) {
@@ -1583,6 +1587,8 @@ function Add-CardDragBehavior {
                 return
             }
             $drag.Active = $true
+            $drag.RestoreFromMaximized =
+                $Form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized
             $drag.StartCursor = [System.Windows.Forms.Cursor]::Position
             $drag.StartLocation = $Form.Location
             $sender.Capture = $true
@@ -1594,6 +1600,45 @@ function Add-CardDragBehavior {
                 return
             }
             $cursor = [System.Windows.Forms.Cursor]::Position
+            if ($drag.RestoreFromMaximized) {
+                # Match the desktop convention: a click does nothing, while a
+                # real drag first restores the window beneath the pointer.
+                $dragSize = [System.Windows.Forms.SystemInformation]::DragSize
+                $distanceX = [Math]::Abs($cursor.X - $drag.StartCursor.X)
+                $distanceY = [Math]::Abs($cursor.Y - $drag.StartCursor.Y)
+                if ($distanceX -lt $dragSize.Width -and $distanceY -lt $dragSize.Height) {
+                    return
+                }
+
+                $restoreBounds = $Form.RestoreBounds
+                $workingArea = [System.Windows.Forms.Screen]::FromControl($Form).WorkingArea
+                $relativeX = if ($workingArea.Width -gt 0) {
+                    [Math]::Min(1.0, [Math]::Max(
+                        0.0,
+                        ([double]$cursor.X - $workingArea.Left) / $workingArea.Width
+                    ))
+                } else {
+                    0.5
+                }
+                $restoredX = [int][Math]::Round($cursor.X - ($restoreBounds.Width * $relativeX))
+                $restoredY = $cursor.Y - 18
+                $Form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+                $Form.Bounds = [System.Drawing.Rectangle]::new(
+                    $restoredX,
+                    $restoredY,
+                    $restoreBounds.Width,
+                    $restoreBounds.Height
+                )
+                Set-FormInsideBounds -Form $Form -VirtualBounds $VirtualBounds
+                $drag.StartCursor = $cursor
+                $drag.StartLocation = $Form.Location
+                $drag.RestoreFromMaximized = $false
+                if ($null -ne $ResultState) {
+                    $ResultState.UserMoved = $true
+                }
+                return
+            }
+
             $newX = $drag.StartLocation.X + ($cursor.X - $drag.StartCursor.X)
             $newY = $drag.StartLocation.Y + ($cursor.Y - $drag.StartCursor.Y)
             $maximumX = $VirtualBounds.Right - $Form.Width - 4
@@ -1610,6 +1655,7 @@ function Add-CardDragBehavior {
             param($sender, $eventArgs)
             if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
                 $drag.Active = $false
+                $drag.RestoreFromMaximized = $false
                 $sender.Capture = $false
             }
         }.GetNewClosure())
@@ -2083,6 +2129,187 @@ function Close-ResultSideCards {
     $ResultState.SideForms.Clear()
 }
 
+# Reuse the result form for minimized mode so its native handle and cleanup
+# lifecycle stay stable.
+function Enter-ResultMinimizedState {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Form -or
+        $ResultState.Form.IsDisposed -or $ResultState.Closing -or
+        $ResultState.IsMinimized) {
+        return
+    }
+
+    $form = $ResultState.Form
+    $currentState = $form.WindowState
+    $ResultState.MinimizedState = if (
+        $currentState -eq [System.Windows.Forms.FormWindowState]::Minimized
+    ) {
+        $ResultState.LastNonMinimizedState
+    } else {
+        $currentState
+    }
+    $ResultState.MinimizedBounds = if (
+        $ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Maximized -or
+        $currentState -eq [System.Windows.Forms.FormWindowState]::Minimized
+    ) {
+        $form.RestoreBounds
+    } else {
+        $form.Bounds
+    }
+    $ResultState.MinimizedMinimumSize = $form.MinimumSize
+    $ResultState.MinimizedMaximumSize = $form.MaximumSize
+    $ResultState.IsMinimized = $true
+
+    if ($ResultState.SettingsPanel.Visible) {
+        $ResultState.SettingsPanel.Visible = $false
+    }
+    Close-ResultSideCards -ResultState $ResultState
+
+    $screen = if ($ResultState.MinimizedBounds.Width -gt 0 -and
+        $ResultState.MinimizedBounds.Height -gt 0) {
+        [System.Windows.Forms.Screen]::FromRectangle($ResultState.MinimizedBounds)
+    } elseif ($form.IsHandleCreated) {
+        [System.Windows.Forms.Screen]::FromControl($form)
+    } else {
+        [System.Windows.Forms.Screen]::PrimaryScreen
+    }
+    $workingArea = $screen.WorkingArea
+    $restoreTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
+        [string]$ResultState.MinimizedRestore.Text,
+        $ResultState.MinimizedRestore.Font,
+        [System.Drawing.Size]::new(4096, 4096),
+        [System.Windows.Forms.TextFormatFlags]::NoPadding -bor
+            [System.Windows.Forms.TextFormatFlags]::SingleLine
+    )
+    $miniHeight = [Math]::Max(46, [int]$restoreTextSize.Height + 18)
+    $closeWidth = [Math]::Max(40, [int][Math]::Round($miniHeight * 0.87))
+    $restoreWidth = [Math]::Max(188, [int]$restoreTextSize.Width + 24)
+    $miniWidth = $restoreWidth + $closeWidth
+    $stackIndex = 0
+    foreach ($otherForm in @($script:ResultWindows.Values)) {
+        if ($null -eq $otherForm -or $otherForm.IsDisposed -or
+            [object]::ReferenceEquals($otherForm, $form)) {
+            continue
+        }
+        $otherState = $otherForm.Tag
+        if ($null -ne $otherState -and [bool]$otherState.IsMinimized) {
+            $otherScreen = [System.Windows.Forms.Screen]::FromControl($otherForm)
+            if ([string]$otherScreen.DeviceName -eq [string]$screen.DeviceName) {
+                $stackIndex++
+            }
+        }
+    }
+    $miniX = [Math]::Max($workingArea.Left + 12, $workingArea.Right - $miniWidth - 18)
+    $miniY = [Math]::Max(
+        $workingArea.Top + 12,
+        $workingArea.Bottom - $miniHeight - 18 - ($stackIndex * ($miniHeight + 8))
+    )
+    $miniSize = [System.Drawing.Size]::new($miniWidth, $miniHeight)
+
+    $form.SuspendLayout()
+    try {
+        if ($currentState -ne [System.Windows.Forms.FormWindowState]::Normal) {
+            $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        $form.MinimumSize = [System.Drawing.Size]::Empty
+        $form.MaximumSize = [System.Drawing.Size]::Empty
+        $form.ResizeEnabled = $false
+        $form.Padding = [System.Windows.Forms.Padding]::new(0)
+        $ResultState.Header.Visible = $false
+        $ResultState.Footer.Visible = $false
+        $ResultState.ContentHost.Visible = $false
+        $form.Bounds = [System.Drawing.Rectangle]::new(
+            $miniX,
+            $miniY,
+            $miniWidth,
+            $miniHeight
+        )
+        $form.MinimumSize = $miniSize
+        $form.MaximumSize = $miniSize
+        $ResultState.MinimizedRestore.Bounds = [System.Drawing.Rectangle]::new(
+            0,
+            0,
+            $restoreWidth,
+            $miniHeight
+        )
+        $ResultState.MinimizedClose.Bounds = [System.Drawing.Rectangle]::new(
+            $restoreWidth,
+            0,
+            $closeWidth,
+            $miniHeight
+        )
+        $ResultState.MinimizedPanel.Visible = $true
+        $ResultState.MinimizedPanel.BringToFront()
+        $form.AccessibleName = '截图翻译已最小化悬浮窗'
+        $form.PerformLayout()
+    } finally {
+        $form.ResumeLayout($true)
+    }
+    # Hide first so focus returns to the previous app, then reveal the strip
+    # without activating it or consuming subsequent keyboard input.
+    $form.Hide()
+    [void][DshCapture.NativeMethods]::ShowWindow($form.Handle, 4)
+    Set-ResultWindowTopMost -Form $form
+    Write-Log -Message (
+        'Result minimized to floating window for {0}; bounds={1}.' -f
+        $ResultState.Id, $form.Bounds
+    )
+}
+
+function Restore-ResultMinimizedWindow {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.Form -or
+        $ResultState.Form.IsDisposed -or -not $ResultState.IsMinimized) {
+        return
+    }
+
+    $form = $ResultState.Form
+    $form.SuspendLayout()
+    try {
+        $ResultState.IsMinimized = $false
+        $ResultState.MinimizedPanel.Visible = $false
+        $form.MinimumSize = [System.Drawing.Size]::Empty
+        $form.MaximumSize = [System.Drawing.Size]::Empty
+        $form.ResizeEnabled = $true
+        $form.Padding = [System.Windows.Forms.Padding]::new(7)
+        $ResultState.Header.Visible = $true
+        $ResultState.Footer.Visible = $true
+        $ResultState.ContentHost.Visible = $true
+        if ($ResultState.MinimizedBounds.Width -gt 0 -and
+            $ResultState.MinimizedBounds.Height -gt 0) {
+            $form.Bounds = $ResultState.MinimizedBounds
+        }
+        $form.MinimumSize = $ResultState.MinimizedMinimumSize
+        $form.MaximumSize = $ResultState.MinimizedMaximumSize
+        if ($ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
+            $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
+        } else {
+            $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        $chromeFactor = [Math]::Min(
+            1.6,
+            [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0)
+        )
+        Resize-ResultChromeForScale -ResultState $ResultState -Factor $chromeFactor
+        $form.AccessibleName = 'DSH 截图翻译主卡'
+        $form.PerformLayout()
+    } finally {
+        $form.ResumeLayout($true)
+    }
+    if (-not $form.Visible) {
+        $form.Show()
+    }
+    Set-ResultWindowTopMost -Form $form
+    $form.Activate()
+    [void][DshCapture.NativeMethods]::SetForegroundWindow($form.Handle)
+    Write-Log -Message (
+        'Result restored from floating window for {0}; state={1}.' -f
+        $ResultState.Id, $form.WindowState
+    )
+}
+
 function Show-ResultSideCard {
     param(
         [string]$Id,
@@ -2499,10 +2726,10 @@ function Close-AllResultBubbles {
         $form = $script:ResultWindows[$id]
         if ($null -ne $form) {
             try {
+                if ($null -ne $form.Tag -and $form.Tag -is [hashtable]) {
+                    Close-ResultSideCards -ResultState $form.Tag
+                }
                 if (-not $form.IsDisposed) {
-                    if ($null -ne $form.Tag -and $form.Tag -is [hashtable]) {
-                        Close-ResultSideCards -ResultState $form.Tag
-                    }
                     $form.Hide()
                     $form.Dispose()
                 }
@@ -2930,6 +3157,54 @@ function Show-ResultBubble {
     $form.Controls.Add($contentHost)
     $contentHost.BringToFront()
 
+    $minimizedPanel = [DshCapture.ResultRoundedPanel]::new()
+    $minimizedPanel.Name = 'ResultMinimizedPanel'
+    $minimizedPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $minimizedPanel.BackColor = $palette.Surface
+    $minimizedPanel.FillColor = $palette.Surface
+    $minimizedPanel.BorderColor = $palette.Border
+    $minimizedPanel.CornerRadius = 12
+    $minimizedPanel.Visible = $false
+    $form.Controls.Add($minimizedPanel)
+
+    $minimizedRestoreButton = [DshCapture.ResultPillButton]::new()
+    $minimizedRestoreButton.Text = '↗  截图翻译 · 还原'
+    $minimizedRestoreButton.AccessibleName = '还原截图翻译结果'
+    $minimizedRestoreButton.BackColor = $palette.Surface
+    $minimizedRestoreButton.FillColor = $palette.Surface
+    $minimizedRestoreButton.HoverFillColor = $palette.Hover
+    $minimizedRestoreButton.PressedFillColor = $palette.Pressed
+    $minimizedRestoreButton.CaptionColor = $palette.Primary
+    $minimizedRestoreButton.CornerRadius = 12
+    $minimizedRestoreButton.LeftAlignText = $true
+    $minimizedRestoreButton.Font = [System.Drawing.Font]::new(
+        'Segoe UI Semibold',
+        9,
+        [System.Drawing.FontStyle]::Regular
+    )
+    $minimizedRestoreButton.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $minimizedRestoreButton.Bounds = [System.Drawing.Rectangle]::new(0, 0, 188, 46)
+    $minimizedRestoreButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
+        [System.Windows.Forms.AnchorStyles]::Left
+    $minimizedPanel.Controls.Add($minimizedRestoreButton)
+
+    $minimizedCloseButton = [DshCapture.ResultIconButton]::new()
+    $minimizedCloseButton.Text = '关闭'
+    $minimizedCloseButton.AccessibleName = '关闭截图翻译结果'
+    $minimizedCloseButton.IconKind = 'close'
+    $minimizedCloseButton.BackColor = $palette.Surface
+    $minimizedCloseButton.FillColor = $palette.Surface
+    $minimizedCloseButton.HoverFillColor = [System.Drawing.Color]::FromArgb(196, 43, 28)
+    $minimizedCloseButton.PressedFillColor = [System.Drawing.Color]::FromArgb(164, 32, 20)
+    $minimizedCloseButton.CaptionColor = $palette.TextMuted
+    $minimizedCloseButton.HoverCaptionColor = [System.Drawing.Color]::White
+    $minimizedCloseButton.PressedCaptionColor = [System.Drawing.Color]::White
+    $minimizedCloseButton.CornerRadius = 12
+    $minimizedCloseButton.Bounds = [System.Drawing.Rectangle]::new(188, 0, 40, 46)
+    $minimizedCloseButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
+        [System.Windows.Forms.AnchorStyles]::Left
+    $minimizedPanel.Controls.Add($minimizedCloseButton)
+
     $contentLayout = [System.Windows.Forms.TableLayoutPanel]::new()
     $contentLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
     $contentLayout.ColumnCount = 1
@@ -3239,8 +3514,18 @@ function Show-ResultBubble {
         HoverLookupEnabled = [bool]$script:HoverLookupEnabled
         SelectionLookupEnabled = [bool]$script:SelectionLookupEnabled
         SyncingInteractionSettings = $false
+        Header             = $header
         SettingsPanel      = $interactionSettingsPanel
         SettingsButton     = $settingsButton
+        MinimizedPanel     = $minimizedPanel
+        MinimizedRestore   = $minimizedRestoreButton
+        MinimizedClose     = $minimizedCloseButton
+        IsMinimized        = $false
+        LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Normal
+        MinimizedState     = [System.Windows.Forms.FormWindowState]::Normal
+        MinimizedBounds    = [System.Drawing.Rectangle]::Empty
+        MinimizedMinimumSize = [System.Drawing.Size]::Empty
+        MinimizedMaximumSize = [System.Drawing.Size]::Empty
         MinimizeButton     = $minimizeButton
         MaximizeButton     = $maximizeButton
         CloseButton        = $closeButton
@@ -3276,6 +3561,7 @@ function Show-ResultBubble {
         VirtualBounds      = $virtualBounds
         SelectionBounds    = $SelectionBounds
         Layout              = $layout
+        ContentHost         = $contentHost
         ContentLayout       = $contentLayout
         SideForms           = $sideForms
         PanePanels          = $panePanels
@@ -3409,6 +3695,16 @@ function Show-ResultBubble {
         }
     }.GetNewClosure())
 
+    $minimizedRestoreButton.Add_Click({
+        Restore-ResultMinimizedWindow -ResultState $state
+    }.GetNewClosure())
+
+    $minimizedCloseButton.Add_Click({
+        Write-Log -Message "Closing result $($state.Id) from its minimized window."
+        Close-ResultSideCards -ResultState $state
+        $form.Close()
+    }.GetNewClosure())
+
     $state.ResizeLogTimer.Interval = 250
     $state.ResizeLogTimer.Add_Tick({
         $state.ResizeLogTimer.Stop()
@@ -3419,7 +3715,25 @@ function Show-ResultBubble {
     }.GetNewClosure())
     $form.Add_Resize({
         param($sender, $eventArgs)
-        if ($form.IsDisposed) { return }
+        if ($form.IsDisposed -or $state.IsMinimized) { return }
+        if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
+            $state.LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Maximized
+        } elseif ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal) {
+            $state.LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+            $enterMinimizedState = {
+                Enter-ResultMinimizedState -ResultState $state
+            }.GetNewClosure()
+            try {
+                [void]$form.BeginInvoke(
+                    [System.Windows.Forms.MethodInvoker]$enterMinimizedState
+                )
+            } catch {
+                & $enterMinimizedState
+            }
+            return
+        }
         $isMaximized = $form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized
         $maximizeButton.Text = if ($isMaximized) { '还原' } else { '最大化' }
         $maximizeButton.AccessibleName = if ($isMaximized) {
@@ -3666,7 +3980,7 @@ function Show-ResultBubble {
             $state.SettingsPanel.Visible = $false
         }
         Write-Log -Message "Result minimize button clicked for $($state.Id)."
-        $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+        Enter-ResultMinimizedState -ResultState $state
     }.GetNewClosure())
 
     $maximizeButton.Add_Click({
@@ -4046,7 +4360,7 @@ function Update-ResultBubble {
             (([int]$view.WordEntryCount -gt 0) -or
                 ([int]$view.LookupEntryCount -gt 0) -or
                 ([int]$view.LookupSegmentCount -gt 0))
-        if ($null -ne $form -and -not $form.IsDisposed) {
+        if ($null -ne $form -and -not $form.IsDisposed -and -not $state.IsMinimized) {
             Set-ResultWindowTopMost -Form $form
             $form.Activate()
         }
@@ -4389,6 +4703,9 @@ namespace DshCapture
             int height,
             uint flags
         );
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr window, int command);
 
         [DllImport("user32.dll")]
         public static extern bool ShowScrollBar(IntPtr window, int bar, bool show);
@@ -4770,6 +5087,7 @@ namespace DshCapture
         private const int ResizeBorderWidth = 7;
         private const float CornerRadius = 10.0f;
         private Color cardBorderColor = Color.FromArgb(220, 229, 240);
+        private bool resizeEnabled = true;
 
         public ResultBubbleForm()
         {
@@ -4783,6 +5101,12 @@ namespace DshCapture
         {
             get { return cardBorderColor; }
             set { cardBorderColor = value; Invalidate(); }
+        }
+
+        public bool ResizeEnabled
+        {
+            get { return resizeEnabled; }
+            set { resizeEnabled = value; }
         }
 
         protected override CreateParams CreateParams
@@ -4884,7 +5208,8 @@ namespace DshCapture
 
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal)
+            if (message.Msg == WM_NCHITTEST && resizeEnabled &&
+                WindowState == FormWindowState.Normal)
             {
                 int resizeHit = GetResizeHitTest(message.LParam);
                 if (resizeHit != HTCLIENT)

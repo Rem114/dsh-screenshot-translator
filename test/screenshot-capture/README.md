@@ -155,7 +155,10 @@ the virtual screen. The frameless window supports edge and corner resizing
 through `WM_NCHITTEST`. Rich-text controls hide system scrollbars so the result
 does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrolling
 continue to work. It remains one draggable window on both wide and narrow screens.
-There are no separate word or meaning forms to manage.
+Dragging the title while maximized restores the window beneath the pointer and
+continues the move. Minimizing swaps the same window to a compact topmost restore
+strip in the lower-right corner, with a separate close control. There are no
+separate word or meaning forms to manage.
 
 ## Control files
 
@@ -214,6 +217,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
 Add `-WordPreviewPath <file.png>` to capture the active word tab, including the
 rounded dictionary-source tag, before the remaining interaction checks run.
 `-ResultFontScale 160` runs the same UI checks at the maximum supported size.
+`-MinimizedPreviewPath <file.png>` captures the floating restore strip.
 `-SmallWindowPreviewPath <file.png>` also exercises the compact window size.
 
 `-ExerciseUi` briefly covers the desktop. It sends a synthetic drag to the real
@@ -236,8 +240,13 @@ result, and verifies through the actual child-window text that:
 - the upper-right minimize, maximize, and close controls render as one aligned
   caption group, while the settings gear sits at the lower-left edge;
 - maximize changes to a restore control and returns to the original window size;
-- minimize produces a taskbar-visible window and restores programmatically;
-  clicking the actual taskbar entry remains a manual check;
+- dragging a maximized title bar restores the original size and moves the window;
+- minimize replaces the full result with an on-screen floating restore strip and
+  its visible close control, then restores the original window from that strip;
+- minimizing from a maximized window restores it as maximized;
+- a result-file update received while minimized leaves the strip compact and does
+  not reactivate it;
+- the minimized strip does not expose resize edges;
 - the result settings panel opens above the lower-left gear without crossing the
   footer, and the gear does not overlap the status or model text;
 - the result settings panel toggles hover and selection lookup independently,
@@ -280,18 +289,22 @@ contents, or drag feel through synthetic input. Those remain manual checks.
 7. Switch among **译文**, **单词释义**, and **意思拆解** several times. Confirm the
    pinned original text remains available and scroll positions do not break.
 8. Use the upper-right controls to minimize, maximize, restore, and close the
-   unified window. Confirm a minimized window can be reopened from the taskbar,
-   and that Escape still closes it.
-9. Open and close the lower-left settings gear. Confirm the interaction panel
-   appears above it and remains fully inside the window at compact sizes.
-10. Confirm **复制全部** copies the complete Markdown report, or the complete
-   structured plain-text report when structured Markdown is absent. Paste into a
-   plain-text editor and compare all source, translation, word, meaning,
-   collocation, and understanding-reminder sections.
-11. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
+   unified window. Confirm minimize leaves the floating restore strip at the
+   lower-right without taking keyboard focus from the previous application,
+   dragging a maximized title bar restores it under the pointer, and Escape still
+   closes the full window. Repeat minimization from the taskbar while maximized.
+9. Create result windows on two monitors, minimize both, and confirm each monitor
+   keeps an independent lower-right stack that can be restored and closed.
+10. Open and close the lower-left settings gear. Confirm the interaction panel
+    appears above it and remains fully inside the window at compact sizes.
+11. Confirm **复制全部** copies the complete Markdown report, or the complete
+    structured plain-text report when structured Markdown is absent. Paste into a
+    plain-text editor and compare all source, translation, word, meaning,
+    collocation, and understanding-reminder sections.
+12. Write `helper-control.json {"action":"exit"}`, wait for shutdown, and restart.
     Confirm the new helper emits `ready` and stays running. Repeat with each sentinel
     name.
-12. Test loading, empty-result, and error-result states. Confirm status and model
+13. Test loading, empty-result, and error-result states. Confirm status and model
     text remain readable and the copy control never copies stale content.
 
 ## Verification limits

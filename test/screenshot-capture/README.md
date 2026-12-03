@@ -156,9 +156,10 @@ through `WM_NCHITTEST`. Rich-text controls hide system scrollbars so the result
 does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrolling
 continue to work. It remains one draggable window on both wide and narrow screens.
 Dragging the title while maximized restores the window beneath the pointer and
-continues the move. Minimizing swaps the same window to a compact topmost restore
-strip in the lower-right corner, with a separate close control. There are no
-separate word or meaning forms to manage.
+continues the move. Minimizing swaps the same window to a circular topmost Google
+Translate icon in the lower-right corner. Left-click restores the result and the
+right-click menu provides restore and close actions. There are no separate word or
+meaning forms to manage.
 
 ## Control files
 
@@ -217,7 +218,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
 Add `-WordPreviewPath <file.png>` to capture the active word tab, including the
 rounded dictionary-source tag, before the remaining interaction checks run.
 `-ResultFontScale 160` runs the same UI checks at the maximum supported size.
-`-MinimizedPreviewPath <file.png>` captures the floating restore strip.
+`-MinimizedPreviewPath <file.png>` captures the circular minimized icon window.
 `-SmallWindowPreviewPath <file.png>` also exercises the compact window size.
 
 `-ExerciseUi` briefly covers the desktop. It sends a synthetic drag to the real
@@ -241,12 +242,14 @@ result, and verifies through the actual child-window text that:
   caption group, while the settings gear sits at the lower-left edge;
 - maximize changes to a restore control and returns to the original window size;
 - dragging a maximized title bar restores the original size and moves the window;
-- minimize replaces the full result with an on-screen floating restore strip and
-  its visible close control, then restores the original window from that strip;
+- minimize replaces the full result with a 64-DIP topmost circular icon window,
+  scaled with the monitor DPI;
+- the icon window is a tabbable push-button with an accessible `谷歌翻译图标`
+  label and restores with either Enter or a physical left-click;
 - minimizing from a maximized window restores it as maximized;
-- a result-file update received while minimized leaves the strip compact and does
+- a result-file update received while minimized leaves the icon compact and does
   not reactivate it;
-- the minimized strip does not expose resize edges;
+- the minimized icon does not expose resize edges;
 - the result settings panel opens above the lower-left gear without crossing the
   footer, and the gear does not overlap the status or model text;
 - the result settings panel toggles hover and selection lookup independently,
@@ -289,10 +292,12 @@ contents, or drag feel through synthetic input. Those remain manual checks.
 7. Switch among **译文**, **单词释义**, and **意思拆解** several times. Confirm the
    pinned original text remains available and scroll positions do not break.
 8. Use the upper-right controls to minimize, maximize, restore, and close the
-   unified window. Confirm minimize leaves the floating restore strip at the
-   lower-right without taking keyboard focus from the previous application,
-   dragging a maximized title bar restores it under the pointer, and Escape still
-   closes the full window. Repeat minimization from the taskbar while maximized.
+   unified window. Confirm minimize leaves a circular Google Translate icon at the
+   lower-right without taking keyboard focus from the previous application.
+   Confirm left-click restores the result and the right-click menu can restore or
+   close it. Dragging a maximized title bar restores it under the pointer, and
+   Escape still closes the full window. Repeat minimization from the taskbar while
+   maximized.
 9. Create result windows on two monitors, minimize both, and confirm each monitor
    keeps an independent lower-right stack that can be restored and closed.
 10. Open and close the lower-left settings gear. Confirm the interaction panel

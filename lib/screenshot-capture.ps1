@@ -2175,17 +2175,16 @@ function Enter-ResultMinimizedState {
         [System.Windows.Forms.Screen]::PrimaryScreen
     }
     $workingArea = $screen.WorkingArea
-    $restoreTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
-        [string]$ResultState.MinimizedRestore.Text,
-        $ResultState.MinimizedRestore.Font,
-        [System.Drawing.Size]::new(4096, 4096),
-        [System.Windows.Forms.TextFormatFlags]::NoPadding -bor
-            [System.Windows.Forms.TextFormatFlags]::SingleLine
-    )
-    $miniHeight = [Math]::Max(46, [int]$restoreTextSize.Height + 18)
-    $closeWidth = [Math]::Max(40, [int][Math]::Round($miniHeight * 0.87))
-    $restoreWidth = [Math]::Max(188, [int]$restoreTextSize.Width + 24)
-    $miniWidth = $restoreWidth + $closeWidth
+    $windowDpi = if ($form.IsHandleCreated) {
+        [DshCapture.NativeMethods]::GetDpiForWindow($form.Handle)
+    } else {
+        [uint32]$form.DeviceDpi
+    }
+    $dpiScale = [Math]::Max(1.0, [double]$windowDpi / 96.0)
+    $miniWidth = [Math]::Max(64, [int][Math]::Round(64 * $dpiScale))
+    $miniHeight = $miniWidth
+    $screenMargin = [Math]::Max(18, [int][Math]::Round(18 * $dpiScale))
+    $stackGap = [Math]::Max(8, [int][Math]::Round(8 * $dpiScale))
     $stackIndex = 0
     foreach ($otherForm in @($script:ResultWindows.Values)) {
         if ($null -eq $otherForm -or $otherForm.IsDisposed -or
@@ -2200,10 +2199,14 @@ function Enter-ResultMinimizedState {
             }
         }
     }
-    $miniX = [Math]::Max($workingArea.Left + 12, $workingArea.Right - $miniWidth - 18)
+    $miniX = [Math]::Max(
+        $workingArea.Left + 12,
+        $workingArea.Right - $miniWidth - $screenMargin
+    )
     $miniY = [Math]::Max(
         $workingArea.Top + 12,
-        $workingArea.Bottom - $miniHeight - 18 - ($stackIndex * ($miniHeight + 8))
+        $workingArea.Bottom - $miniHeight - $screenMargin -
+            ($stackIndex * ($miniHeight + $stackGap))
     )
     $miniSize = [System.Drawing.Size]::new($miniWidth, $miniHeight)
 
@@ -2215,6 +2218,7 @@ function Enter-ResultMinimizedState {
         $form.MinimumSize = [System.Drawing.Size]::Empty
         $form.MaximumSize = [System.Drawing.Size]::Empty
         $form.ResizeEnabled = $false
+        $form.CornerRadius = $miniWidth / 2.0
         $form.Padding = [System.Windows.Forms.Padding]::new(0)
         $ResultState.Header.Visible = $false
         $ResultState.Footer.Visible = $false
@@ -2227,18 +2231,9 @@ function Enter-ResultMinimizedState {
         )
         $form.MinimumSize = $miniSize
         $form.MaximumSize = $miniSize
-        $ResultState.MinimizedRestore.Bounds = [System.Drawing.Rectangle]::new(
-            0,
-            0,
-            $restoreWidth,
-            $miniHeight
-        )
-        $ResultState.MinimizedClose.Bounds = [System.Drawing.Rectangle]::new(
-            $restoreWidth,
-            0,
-            $closeWidth,
-            $miniHeight
-        )
+        $ResultState.MinimizedPanel.CornerRadius = $miniWidth / 2
+        $ResultState.MinimizedIcon.CornerRadius = $miniWidth / 2
+        $ResultState.MinimizedIcon.Invalidate()
         $ResultState.MinimizedPanel.Visible = $true
         $ResultState.MinimizedPanel.BringToFront()
         $form.AccessibleName = '截图翻译已最小化悬浮窗'
@@ -2270,9 +2265,11 @@ function Restore-ResultMinimizedWindow {
     try {
         $ResultState.IsMinimized = $false
         $ResultState.MinimizedPanel.Visible = $false
+        $ResultState.MinimizedIcon.CornerRadius = 32
         $form.MinimumSize = [System.Drawing.Size]::Empty
         $form.MaximumSize = [System.Drawing.Size]::Empty
         $form.ResizeEnabled = $true
+        $form.CornerRadius = 10.0
         $form.Padding = [System.Windows.Forms.Padding]::new(7)
         $ResultState.Header.Visible = $true
         $ResultState.Footer.Visible = $true
@@ -3163,47 +3160,113 @@ function Show-ResultBubble {
     $minimizedPanel.BackColor = $palette.Surface
     $minimizedPanel.FillColor = $palette.Surface
     $minimizedPanel.BorderColor = $palette.Border
-    $minimizedPanel.CornerRadius = 12
+    $minimizedPanel.CornerRadius = 32
     $minimizedPanel.Visible = $false
     $form.Controls.Add($minimizedPanel)
 
-    $minimizedRestoreButton = [DshCapture.ResultPillButton]::new()
-    $minimizedRestoreButton.Text = '↗  截图翻译 · 还原'
-    $minimizedRestoreButton.AccessibleName = '还原截图翻译结果'
-    $minimizedRestoreButton.BackColor = $palette.Surface
-    $minimizedRestoreButton.FillColor = $palette.Surface
-    $minimizedRestoreButton.HoverFillColor = $palette.Hover
-    $minimizedRestoreButton.PressedFillColor = $palette.Pressed
-    $minimizedRestoreButton.CaptionColor = $palette.Primary
-    $minimizedRestoreButton.CornerRadius = 12
-    $minimizedRestoreButton.LeftAlignText = $true
-    $minimizedRestoreButton.Font = [System.Drawing.Font]::new(
-        'Segoe UI Semibold',
-        9,
-        [System.Drawing.FontStyle]::Regular
-    )
-    $minimizedRestoreButton.Cursor = [System.Windows.Forms.Cursors]::Hand
-    $minimizedRestoreButton.Bounds = [System.Drawing.Rectangle]::new(0, 0, 188, 46)
-    $minimizedRestoreButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
-        [System.Windows.Forms.AnchorStyles]::Left
-    $minimizedPanel.Controls.Add($minimizedRestoreButton)
+    $minimizedIconImage = $null
+    $minimizedIconPath = Join-Path $PSScriptRoot 'assets\google-translate.png'
+    if ([System.IO.File]::Exists($minimizedIconPath)) {
+        $iconStream = $null
+        $sourceIcon = $null
+        $iconGraphics = $null
+        try {
+            $iconStream = [System.IO.MemoryStream]::new(
+                [System.IO.File]::ReadAllBytes($minimizedIconPath),
+                $false
+            )
+            $sourceIcon = [System.Drawing.Image]::FromStream($iconStream)
+            $minimizedIconImage = [System.Drawing.Bitmap]::new(
+                $sourceIcon.Width,
+                $sourceIcon.Height,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
+            )
+            $iconGraphics = [System.Drawing.Graphics]::FromImage($minimizedIconImage)
+            $iconGraphics.DrawImageUnscaled($sourceIcon, 0, 0)
+            Write-Log -Message (
+                'Loaded minimized translation icon from {0}; {1}x{2}.' -f
+                $minimizedIconPath, $minimizedIconImage.Width, $minimizedIconImage.Height
+            )
+        } catch {
+            if ($null -ne $minimizedIconImage) {
+                $minimizedIconImage.Dispose()
+                $minimizedIconImage = $null
+            }
+            Write-Log -Level WARN -Message 'Unable to load the minimized translation icon.' `
+                -Exception $_.Exception
+        } finally {
+            if ($null -ne $iconGraphics) {
+                $iconGraphics.Dispose()
+            }
+            if ($null -ne $sourceIcon) {
+                $sourceIcon.Dispose()
+            }
+            if ($null -ne $iconStream) {
+                $iconStream.Dispose()
+            }
+        }
+    }
+    if ($null -eq $minimizedIconImage) {
+        $minimizedIconImage = [System.Drawing.Bitmap]::new(128, 128)
+        $fallbackGraphics = [System.Drawing.Graphics]::FromImage($minimizedIconImage)
+        try {
+            $fallbackGraphics.Clear([System.Drawing.Color]::FromArgb(66, 133, 244))
+            $fallbackFont = [System.Drawing.Font]::new(
+                'Segoe UI Semibold',
+                42,
+                [System.Drawing.FontStyle]::Regular
+            )
+            try {
+                $textSize = [System.Windows.Forms.TextRenderer]::MeasureText('文', $fallbackFont)
+                [System.Windows.Forms.TextRenderer]::DrawText(
+                    $fallbackGraphics,
+                    '文',
+                    $fallbackFont,
+                    [System.Drawing.Rectangle]::new(
+                        [int](128 - $textSize.Width) / 2,
+                        [int](128 - $textSize.Height) / 2,
+                        $textSize.Width,
+                        $textSize.Height
+                    ),
+                    [System.Drawing.Color]::White,
+                    [System.Windows.Forms.TextFormatFlags]::NoPadding
+                )
+            } finally {
+                $fallbackFont.Dispose()
+            }
+        } finally {
+            $fallbackGraphics.Dispose()
+        }
+    }
 
-    $minimizedCloseButton = [DshCapture.ResultIconButton]::new()
-    $minimizedCloseButton.Text = '关闭'
-    $minimizedCloseButton.AccessibleName = '关闭截图翻译结果'
-    $minimizedCloseButton.IconKind = 'close'
-    $minimizedCloseButton.BackColor = $palette.Surface
-    $minimizedCloseButton.FillColor = $palette.Surface
-    $minimizedCloseButton.HoverFillColor = [System.Drawing.Color]::FromArgb(196, 43, 28)
-    $minimizedCloseButton.PressedFillColor = [System.Drawing.Color]::FromArgb(164, 32, 20)
-    $minimizedCloseButton.CaptionColor = $palette.TextMuted
-    $minimizedCloseButton.HoverCaptionColor = [System.Drawing.Color]::White
-    $minimizedCloseButton.PressedCaptionColor = [System.Drawing.Color]::White
-    $minimizedCloseButton.CornerRadius = 12
-    $minimizedCloseButton.Bounds = [System.Drawing.Rectangle]::new(188, 0, 40, 46)
-    $minimizedCloseButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
-        [System.Windows.Forms.AnchorStyles]::Left
-    $minimizedPanel.Controls.Add($minimizedCloseButton)
+    $minimizedIcon = [DshCapture.ResultImageButton]::new()
+    $minimizedIcon.Name = 'ResultMinimizedIcon'
+    $minimizedIcon.Text = '谷歌翻译图标'
+    $minimizedIcon.AccessibleName = '还原截图翻译结果'
+    $minimizedIcon.AccessibleDescription = '单击还原截图翻译窗口，右键或按 Shift+F10 查看更多操作'
+    $minimizedIcon.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $minimizedIcon.BackColor = $palette.Surface
+    $minimizedIcon.FillColor = $palette.Surface
+    $minimizedIcon.HoverFillColor = $palette.Surface
+    $minimizedIcon.PressedFillColor = $palette.Surface
+    $minimizedIcon.OutlineColor = $palette.Border
+    $minimizedIcon.CornerRadius = 32
+    $minimizedIcon.Image = $minimizedIconImage
+    $minimizedIcon.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $minimizedIcon.TabStop = $true
+    $minimizedPanel.Controls.Add($minimizedIcon)
+
+    $minimizedMenu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $minimizedMenu.ShowImageMargin = $false
+    $minimizedRestoreItem = [System.Windows.Forms.ToolStripMenuItem]::new('还原截图翻译')
+    $minimizedCloseItem = [System.Windows.Forms.ToolStripMenuItem]::new('关闭截图翻译')
+    [void]$minimizedMenu.Items.Add($minimizedRestoreItem)
+    [void]$minimizedMenu.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+    [void]$minimizedMenu.Items.Add($minimizedCloseItem)
+    $minimizedIcon.ContextMenuStrip = $minimizedMenu
+
+    $minimizedToolTip = [System.Windows.Forms.ToolTip]::new()
+    $minimizedToolTip.SetToolTip($minimizedIcon, '单击还原截图翻译 · 右键查看更多')
 
     $contentLayout = [System.Windows.Forms.TableLayoutPanel]::new()
     $contentLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -3518,8 +3581,12 @@ function Show-ResultBubble {
         SettingsPanel      = $interactionSettingsPanel
         SettingsButton     = $settingsButton
         MinimizedPanel     = $minimizedPanel
-        MinimizedRestore   = $minimizedRestoreButton
-        MinimizedClose     = $minimizedCloseButton
+        MinimizedIcon      = $minimizedIcon
+        MinimizedIconImage = $minimizedIconImage
+        MinimizedMenu      = $minimizedMenu
+        MinimizedRestoreItem = $minimizedRestoreItem
+        MinimizedCloseItem = $minimizedCloseItem
+        MinimizedToolTip   = $minimizedToolTip
         IsMinimized        = $false
         LastNonMinimizedState = [System.Windows.Forms.FormWindowState]::Normal
         MinimizedState     = [System.Windows.Forms.FormWindowState]::Normal
@@ -3695,11 +3762,45 @@ function Show-ResultBubble {
         }
     }.GetNewClosure())
 
-    $minimizedRestoreButton.Add_Click({
+    $restoreFromMinimizedIcon = {
         Restore-ResultMinimizedWindow -ResultState $state
+    }.GetNewClosure()
+    $minimizedIcon.Add_Click({
+        & $restoreFromMinimizedIcon
+    }.GetNewClosure())
+    $minimizedIcon.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Enter -or
+            $eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Space) {
+            $eventArgs.SuppressKeyPress = $true
+            $sender.PerformClick()
+            return
+        }
+        if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::F10 -and
+            $eventArgs.Shift) {
+            $eventArgs.SuppressKeyPress = $true
+            $state.MinimizedMenu.Show(
+                $state.MinimizedIcon,
+                [System.Drawing.Point]::new(0, $state.MinimizedIcon.Height)
+            )
+        }
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseEnter({
+        $state.MinimizedPanel.BorderColor = $palette.Primary
+        $state.MinimizedIcon.OutlineColor = $palette.Primary
+        $state.MinimizedIcon.Invalidate()
+    }.GetNewClosure())
+    $minimizedIcon.Add_MouseLeave({
+        $state.MinimizedPanel.BorderColor = $palette.Border
+        $state.MinimizedIcon.OutlineColor = $palette.Border
+        $state.MinimizedIcon.Invalidate()
     }.GetNewClosure())
 
-    $minimizedCloseButton.Add_Click({
+    $minimizedRestoreItem.Add_Click({
+        & $restoreFromMinimizedIcon
+    }.GetNewClosure())
+
+    $minimizedCloseItem.Add_Click({
         Write-Log -Message "Closing result $($state.Id) from its minimized window."
         Close-ResultSideCards -ResultState $state
         $form.Close()
@@ -4046,11 +4147,37 @@ function Show-ResultBubble {
         }
     }.GetNewClosure())
 
+    $releaseMinimizedIconResources = {
+        foreach ($propertyName in @(
+            'MinimizedToolTip',
+            'MinimizedMenu',
+            'MinimizedIconImage'
+        )) {
+            $resource = $state[$propertyName]
+            if ($null -eq $resource) { continue }
+            try {
+                $resource.Dispose()
+            } catch {
+                Write-Log -Level WARN -Message (
+                    'Failed to release minimized icon resource {0} for {1}.' -f
+                    $propertyName, $state.Id
+                ) -Exception $_.Exception
+            } finally {
+                $state[$propertyName] = $null
+            }
+        }
+    }.GetNewClosure()
+    $form.Add_Disposed({
+        param($sender, $eventArgs)
+        & $releaseMinimizedIconResources
+    }.GetNewClosure())
+
     $resultPendingRegistry = $script:ResultPending
     $resultWindowRegistry = $script:ResultWindows
     $form.Add_FormClosed({
         param($sender, $eventArgs)
         try {
+            & $releaseMinimizedIconResources
             if ($null -ne $state.ModelMenu) {
                 $state.ModelMenu.Dispose()
                 $state.ModelMenu = $null
@@ -4711,6 +4838,9 @@ namespace DshCapture
         public static extern bool ShowScrollBar(IntPtr window, int bar, bool show);
 
         [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr window);
+
+        [DllImport("user32.dll")]
         public static extern IntPtr SetCapture(IntPtr window);
 
         [DllImport("user32.dll")]
@@ -5085,7 +5215,7 @@ namespace DshCapture
         private const int HTBOTTOMLEFT = 16;
         private const int HTBOTTOMRIGHT = 17;
         private const int ResizeBorderWidth = 7;
-        private const float CornerRadius = 10.0f;
+        private float cornerRadius = 10.0f;
         private Color cardBorderColor = Color.FromArgb(220, 229, 240);
         private bool resizeEnabled = true;
 
@@ -5107,6 +5237,17 @@ namespace DshCapture
         {
             get { return resizeEnabled; }
             set { resizeEnabled = value; }
+        }
+
+        public float CornerRadius
+        {
+            get { return cornerRadius; }
+            set
+            {
+                cornerRadius = Math.Max(0.0f, value);
+                ApplyRoundedRegion();
+                Invalidate();
+            }
         }
 
         protected override CreateParams CreateParams
@@ -5141,7 +5282,7 @@ namespace DshCapture
                 if (previous != null) previous.Dispose();
                 return;
             }
-            using (GraphicsPath path = CreateRoundedPath(new RectangleF(0.0f, 0.0f, Width, Height), CornerRadius))
+            using (GraphicsPath path = CreateRoundedPath(new RectangleF(0.0f, 0.0f, Width, Height), cornerRadius))
             {
                 Region previous = Region;
                 Region = new Region(path);
@@ -5185,23 +5326,26 @@ namespace DshCapture
             base.OnPaint(eventArgs);
             eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             RectangleF bounds = new RectangleF(0.75f, 0.75f, Width - 1.5f, Height - 1.5f);
-            using (GraphicsPath path = CreateRoundedPath(bounds, CornerRadius - 0.75f))
+            using (GraphicsPath path = CreateRoundedPath(bounds, Math.Max(0.5f, cornerRadius - 0.75f)))
             using (Pen border = new Pen(cardBorderColor, 1.0f))
             {
                 eventArgs.Graphics.DrawPath(border, path);
             }
 
-            using (Pen grip = new Pen(Color.FromArgb(160, cardBorderColor), 1.0f))
+            if (resizeEnabled)
             {
-                for (int offset = 2; offset <= 6; offset += 2)
+                using (Pen grip = new Pen(Color.FromArgb(160, cardBorderColor), 1.0f))
                 {
-                    eventArgs.Graphics.DrawLine(
-                        grip,
-                        Width - offset - 1,
-                        Height - 2,
-                        Width - 2,
-                        Height - offset - 1
-                    );
+                    for (int offset = 2; offset <= 6; offset += 2)
+                    {
+                        eventArgs.Graphics.DrawLine(
+                            grip,
+                            Width - offset - 1,
+                            Height - 2,
+                            Width - 2,
+                            Height - offset - 1
+                        );
+                    }
                 }
             }
         }
@@ -5468,6 +5612,36 @@ namespace DshCapture
                 textColor,
                 textFlags
             );
+        }
+    }
+
+    public class ResultImageButton : ResultPillButton
+    {
+        public ResultImageButton()
+        {
+            AccessibleRole = AccessibleRole.PushButton;
+            ShowFocusRing = true;
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            Graphics graphics = eventArgs.Graphics;
+            PaintPillSurface(graphics);
+            if (Image == null) return;
+
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            Rectangle destination = new Rectangle(2, 2, Math.Max(1, Width - 4), Math.Max(1, Height - 4));
+            graphics.DrawImage(Image, destination);
+
+            if (Focused && ShowFocusRing)
+            {
+                using (Pen focus = new Pen(Color.FromArgb(90, Color.Black), 2.0f))
+                {
+                    graphics.DrawEllipse(focus, 1.5f, 1.5f, Width - 4.0f, Height - 4.0f);
+                }
+            }
         }
     }
 

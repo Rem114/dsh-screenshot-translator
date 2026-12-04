@@ -212,10 +212,11 @@ and narrow screens. Dragging the title while maximized restores the window benea
 the pointer and continues the move. Minimizing swaps the same window to a
 draggable circular topmost Google Translate icon centered exactly on the minimize
 button, including upper-corner layouts where the circle can overhang the screen
-edge. Moving the icon does not change the saved restore bounds. A left-click
-restores the full window to its exact pre-minimize position and size, or restores
-it maximized when it was maximized. The right-click menu provides restore and
-close actions.
+edge. Moving the icon changes the restore anchor but not the pre-minimize window
+size. A left-click restores the full window with its minimize-button center on the
+icon center, or restores it maximized when it was maximized. A window anchored near
+the upper-left can extend beyond the left screen edge so the button-center match
+stays exact. The right-click menu provides restore and close actions.
 
 ## Control files
 
@@ -341,7 +342,10 @@ result, and verifies through the actual child-window text that:
   the full result is tested in both upper-left and upper-right layouts, allowing
   only the circle edge to overhang the screen;
 - moving the circular icon does not trigger its restore action, and a later
-  synthesized button click restores the full window at its original pre-minimize bounds;
+  synthesized button click keeps the pre-minimize size while repositioning the
+  window so its minimize-button center matches the moved icon center;
+- the same button-center assertion is repeated after moving the icon to the
+  upper-left and upper-right screen corners;
 - a completed manual window resize writes DPI-independent dimensions to
   `result-window-state.json`, and a second screenshot opens at that saved size;
 - the icon window is a tabbable push-button with an accessible `谷歌翻译图标`

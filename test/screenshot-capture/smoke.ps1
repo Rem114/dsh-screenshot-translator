@@ -880,6 +880,7 @@ $summary = [ordered]@{
     dictionaryRetainedOnModelFailure = $false
     dictionaryMergedAfterModel = $false; redundantDictionaryCanceled = $false
     progressiveViewPreserved = $false; windowCornerIconCentered = $false
+    draggedIconRestoreAnchored = $false
     resultWindowSizePersisted = $false; resultWindowSizeReused = $false
 }
 
@@ -1553,6 +1554,22 @@ moving fast or doing something in a short time
             ).Contains(('Result restored from floating window for {0}; state=' -f $captureId)) -and
                 [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow))
         }
+        $buttonOffsetX =
+            $preMinimizeButtonCenterX - $preMinimizePhysicalBounds.Left
+        $buttonOffsetY =
+            $preMinimizeButtonCenterY - $preMinimizePhysicalBounds.Top
+        $draggedIconCenterX = (
+            $draggedMinimizedBounds.Left + $draggedMinimizedBounds.Right
+        ) / 2.0
+        $draggedIconCenterY = (
+            $draggedMinimizedBounds.Top + $draggedMinimizedBounds.Bottom
+        ) / 2.0
+        $expectedRestoredLeft = [int][Math]::Round(
+            $draggedIconCenterX - $buttonOffsetX
+        )
+        $expectedRestoredTop = [int][Math]::Round(
+            $draggedIconCenterY - $buttonOffsetY
+        )
         $restoredBoundsContext =
             [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
         try {
@@ -1560,16 +1577,16 @@ moving fast or doing something in a short time
                 $preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left
             $expectedRestoreHeight =
                 $preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top
-            Wait-Until -Timeout $TimeoutSeconds -Description 'restored window bounds' -Condition {
+            Wait-Until -Timeout $TimeoutSeconds -Description 'button-anchored window restore' -Condition {
                 $candidateRestoredBounds =
                     [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
                 $restoredFromMinimizedBounds = $candidateRestoredBounds
                 return (
                     [Math]::Abs(
-                        $candidateRestoredBounds.Left - $preMinimizePhysicalBounds.Left
+                        $candidateRestoredBounds.Left - $expectedRestoredLeft
                     ) -le 2 -and
                     [Math]::Abs(
-                        $candidateRestoredBounds.Top - $preMinimizePhysicalBounds.Top
+                        $candidateRestoredBounds.Top - $expectedRestoredTop
                     ) -le 2 -and
                     [Math]::Abs(
                         ($candidateRestoredBounds.Right - $candidateRestoredBounds.Left) -
@@ -1583,6 +1600,11 @@ moving fast or doing something in a short time
             }
             $restoredFromMinimizedBounds =
                 [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+            $restoredMinimizeButtonBounds =
+                [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+                    $resultWindow,
+                    '最小化'
+                )
         } finally {
             if ($restoredBoundsContext -ne [IntPtr]::Zero) {
                 [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
@@ -1590,11 +1612,17 @@ moving fast or doing something in a short time
                 )
             }
         }
+        $restoredMinimizeButtonCenterX = (
+            $restoredMinimizeButtonBounds.Left + $restoredMinimizeButtonBounds.Right
+        ) / 2.0
+        $restoredMinimizeButtonCenterY = (
+            $restoredMinimizeButtonBounds.Top + $restoredMinimizeButtonBounds.Bottom
+        ) / 2.0
         if ([Math]::Abs(
-                $restoredFromMinimizedBounds.Left - $preMinimizePhysicalBounds.Left
+                $restoredFromMinimizedBounds.Left - $expectedRestoredLeft
             ) -gt 2 -or
             [Math]::Abs(
-                $restoredFromMinimizedBounds.Top - $preMinimizePhysicalBounds.Top
+                $restoredFromMinimizedBounds.Top - $expectedRestoredTop
             ) -gt 2 -or
             [Math]::Abs(
                 ($restoredFromMinimizedBounds.Right - $restoredFromMinimizedBounds.Left) -
@@ -1605,14 +1633,32 @@ moving fast or doing something in a short time
                 $expectedRestoreHeight
             ) -gt 2) {
             throw (
-                "The floating window did not restore to the original pre-minimize bounds: " +
+                "The floating window did not restore around its button anchor: " +
                 "actual=$($restoredFromMinimizedBounds.Left),$($restoredFromMinimizedBounds.Top)-" +
                 "$($restoredFromMinimizedBounds.Right),$($restoredFromMinimizedBounds.Bottom); " +
-                "expected=$($preMinimizePhysicalBounds.Left),$($preMinimizePhysicalBounds.Top)-" +
-                "$($preMinimizePhysicalBounds.Right),$($preMinimizePhysicalBounds.Bottom); " +
-                "icon=$($draggedMinimizedBounds.Left),$($draggedMinimizedBounds.Top)"
+                "expected=$expectedRestoredLeft,$expectedRestoredTop-" +
+                "$($expectedRestoredLeft + $expectedRestoreWidth)," +
+                "$($expectedRestoredTop + $expectedRestoreHeight); " +
+                "iconCenter=$draggedIconCenterX,$draggedIconCenterY; " +
+                "buttonOffset=$buttonOffsetX,$buttonOffsetY"
             )
         }
+        if ([Math]::Abs(
+                $restoredMinimizeButtonCenterX - $draggedIconCenterX
+            ) -gt 2 -or
+            [Math]::Abs(
+                $restoredMinimizeButtonCenterY - $draggedIconCenterY
+            ) -gt 2) {
+            throw (
+                'The restored minimize button missed the dragged icon center: ' +
+                'buttonCenter={0},{1}; iconCenter={2},{3}; window={4},{5}-{6},{7}' -f
+                $restoredMinimizeButtonCenterX, $restoredMinimizeButtonCenterY,
+                $draggedIconCenterX, $draggedIconCenterY,
+                $restoredFromMinimizedBounds.Left, $restoredFromMinimizedBounds.Top,
+                $restoredFromMinimizedBounds.Right, $restoredFromMinimizedBounds.Bottom
+            )
+        }
+        $summary.draggedIconRestoreAnchored = $true
         $summary.windowCaptionControls = $true
         $summary.floatingMinimizeWindow = $true
 
@@ -1715,6 +1761,47 @@ moving fast or doing something in a short time
                         $cornerIconBounds.Left, $cornerIconBounds.Top,
                         $cornerIconBounds.Right, $cornerIconBounds.Bottom
                 }
+                $cornerIconTargetX = if ($cornerCase.Name -eq 'upper-left') {
+                    $virtualScreenBounds.Left + 4
+                } else {
+                    $virtualScreenBounds.Right - $minimizedWidth - 4
+                }
+                $cornerIconTargetY = $virtualScreenBounds.Top + 4
+                if (-not [DshCaptureSmokeNative]::MoveWindowKeepSize(
+                    $resultWindow,
+                    $cornerIconTargetX,
+                    $cornerIconTargetY
+                )) {
+                    throw "Could not move the floating icon to $($cornerCase.Name)."
+                }
+                Wait-Until -Timeout $TimeoutSeconds -Description (
+                    "floating icon at $($cornerCase.Name)"
+                ) -Condition {
+                    $candidateIconBounds =
+                        [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                    return (
+                        [Math]::Abs($candidateIconBounds.Left - $cornerIconTargetX) -le 2 -and
+                        [Math]::Abs($candidateIconBounds.Top - $cornerIconTargetY) -le 2
+                    )
+                }
+                $draggedCornerIconBounds =
+                    [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $draggedCornerIconCenterX = (
+                    $draggedCornerIconBounds.Left + $draggedCornerIconBounds.Right
+                ) / 2.0
+                $draggedCornerIconCenterY = (
+                    $draggedCornerIconBounds.Top + $draggedCornerIconBounds.Bottom
+                ) / 2.0
+                $cornerButtonOffsetX =
+                    $cornerButtonCenterX - $cornerCase.X
+                $cornerButtonOffsetY =
+                    $cornerButtonCenterY - $cornerCase.Y
+                $expectedCornerWindowLeft = [int][Math]::Round(
+                    $draggedCornerIconCenterX - $cornerButtonOffsetX
+                )
+                $expectedCornerWindowTop = [int][Math]::Round(
+                    $draggedCornerIconCenterY - $cornerButtonOffsetY
+                )
                 $cornerRestoreLogBefore = (Read-LogSafe $logPath).Length
                 if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
                     $resultWindow,
@@ -1733,7 +1820,54 @@ moving fast or doing something in a short time
                     )
                 }
                 Wait-Until -Timeout $TimeoutSeconds -Description (
-                    "corner restore bounds at $($cornerCase.Name)"
+                    "corner button-anchor bounds at $($cornerCase.Name)"
+                ) -Condition {
+                    $candidateCornerBounds =
+                        [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                    return (
+                        [Math]::Abs(
+                            $candidateCornerBounds.Left - $expectedCornerWindowLeft
+                        ) -le 2 -and
+                        [Math]::Abs(
+                            $candidateCornerBounds.Top - $expectedCornerWindowTop
+                        ) -le 2
+                    )
+                }
+                $restoredCornerButtonBounds =
+                    [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+                        $resultWindow,
+                        '最小化'
+                    )
+                $restoredCornerButtonCenterX = (
+                    $restoredCornerButtonBounds.Left + $restoredCornerButtonBounds.Right
+                ) / 2.0
+                $restoredCornerButtonCenterY = (
+                    $restoredCornerButtonBounds.Top + $restoredCornerButtonBounds.Bottom
+                ) / 2.0
+                if ([Math]::Abs(
+                        $restoredCornerButtonCenterX - $draggedCornerIconCenterX
+                    ) -gt 2 -or
+                    [Math]::Abs(
+                        $restoredCornerButtonCenterY - $draggedCornerIconCenterY
+                    ) -gt 2) {
+                    throw (
+                        'Dragged corner icon was not restored to the minimize-button center at {0}: ' +
+                        'buttonCenter={1},{2}; iconCenter={3},{4}; expectedWindow={5},{6}' -f
+                        $cornerCase.Name,
+                        $restoredCornerButtonCenterX, $restoredCornerButtonCenterY,
+                        $draggedCornerIconCenterX, $draggedCornerIconCenterY,
+                        $expectedCornerWindowLeft, $expectedCornerWindowTop
+                    )
+                }
+                if (-not [DshCaptureSmokeNative]::MoveWindowKeepSize(
+                    $resultWindow,
+                    [int]$cornerCase.X,
+                    [int]$cornerCase.Y
+                )) {
+                    throw "Could not restore the test window position at $($cornerCase.Name)."
+                }
+                Wait-Until -Timeout $TimeoutSeconds -Description (
+                    "recovered result position at $($cornerCase.Name)"
                 ) -Condition {
                     $candidateCornerBounds =
                         [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)

@@ -585,7 +585,11 @@ function Update-ResultRichTextScale {
 }
 
 function Resize-ResultChromeForScale {
-    param([hashtable]$ResultState, [double]$Factor)
+    param(
+        [hashtable]$ResultState,
+        [double]$Factor,
+        [switch]$PreserveLocation
+    )
 
     if ($null -eq $ResultState) { return }
     if ($ResultState.ContainsKey('IsMinimized') -and $ResultState.IsMinimized) {
@@ -702,9 +706,11 @@ function Resize-ResultChromeForScale {
             if ($ResultState.Form.Height -lt $scaledMinimumHeight) {
                 $ResultState.Form.Height = $scaledMinimumHeight
             }
-            Set-FormInsideBounds `
-                -Form $ResultState.Form `
-                -VirtualBounds $ResultState.VirtualBounds
+            if (-not $PreserveLocation) {
+                Set-FormInsideBounds `
+                    -Form $ResultState.Form `
+                    -VirtualBounds $ResultState.VirtualBounds
+            }
         }
     }
 }
@@ -4191,6 +4197,17 @@ function Enter-ResultMinimizedState {
     } else {
         $null
     }
+    $ResultState.MinimizeButtonOffset = if ($null -ne $buttonCenter -and
+        $ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Normal -and
+        $ResultState.MinimizedBounds.Width -gt 0 -and
+        $ResultState.MinimizedBounds.Height -gt 0) {
+        [System.Drawing.Point]::new(
+            $buttonCenter.X - $ResultState.MinimizedBounds.Left,
+            $buttonCenter.Y - $ResultState.MinimizedBounds.Top
+        )
+    } else {
+        [System.Drawing.Point]::Empty
+    }
 
     $screen = $null
     if ($null -ne $buttonCenter) {
@@ -4309,8 +4326,8 @@ function Enter-ResultMinimizedState {
     [void][DshCapture.NativeMethods]::ShowWindow($form.Handle, 4)
     Set-ResultWindowTopMost -Form $form
     Write-Log -Message (
-        'Result minimized to floating window for {0}; bounds={1}.' -f
-        $ResultState.Id, $form.Bounds
+        'Result minimized to floating window for {0}; bounds={1}; buttonCenter={2}; buttonOffset={3}.' -f
+        $ResultState.Id, $form.Bounds, $buttonCenter, $ResultState.MinimizeButtonOffset
     )
 }
 
@@ -4323,6 +4340,32 @@ function Restore-ResultMinimizedWindow {
     }
 
     $form = $ResultState.Form
+    $buttonOffset = if ($ResultState.ContainsKey('MinimizeButtonOffset')) {
+        $ResultState.MinimizeButtonOffset
+    } else {
+        [System.Drawing.Point]::Empty
+    }
+    $restoreToButtonAnchor = (
+        $ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Normal -and
+        -not $buttonOffset.IsEmpty -and
+        $ResultState.MinimizedBounds.Width -gt 0 -and
+        $ResultState.MinimizedBounds.Height -gt 0
+    )
+    $restoredBounds = $ResultState.MinimizedBounds
+    if ($restoreToButtonAnchor) {
+        $iconCenterX = [int][Math]::Round(
+            ($form.Left + $form.Right) / 2.0
+        )
+        $iconCenterY = [int][Math]::Round(
+            ($form.Top + $form.Bottom) / 2.0
+        )
+        $restoredBounds = [System.Drawing.Rectangle]::new(
+            $iconCenterX - $buttonOffset.X,
+            $iconCenterY - $buttonOffset.Y,
+            $ResultState.MinimizedBounds.Width,
+            $ResultState.MinimizedBounds.Height
+        )
+    }
     $form.SuspendLayout()
     try {
         $ResultState.IsMinimized = $false
@@ -4336,11 +4379,8 @@ function Restore-ResultMinimizedWindow {
         $ResultState.Header.Visible = $true
         $ResultState.Footer.Visible = $true
         $ResultState.ContentHost.Visible = $true
-        if ($ResultState.MinimizedBounds.Width -gt 0 -and
-            $ResultState.MinimizedBounds.Height -gt 0) {
-            # Keep the icon movable, but restore the full window to the exact
-            # bounds it had before minimization.
-            $form.Bounds = $ResultState.MinimizedBounds
+        if ($restoredBounds.Width -gt 0 -and $restoredBounds.Height -gt 0) {
+            $form.Bounds = $restoredBounds
         }
         $form.MinimumSize = $ResultState.MinimizedMinimumSize
         $form.MaximumSize = $ResultState.MinimizedMaximumSize
@@ -4348,15 +4388,20 @@ function Restore-ResultMinimizedWindow {
             $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
         } else {
             $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
-            Set-FormInsideBounds `
-                -Form $form `
-                -VirtualBounds $ResultState.VirtualBounds
+            if (-not $restoreToButtonAnchor) {
+                Set-FormInsideBounds `
+                    -Form $form `
+                    -VirtualBounds $ResultState.VirtualBounds
+            }
         }
         $chromeFactor = [Math]::Min(
             1.6,
             [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0)
         )
-        Resize-ResultChromeForScale -ResultState $ResultState -Factor $chromeFactor
+        Resize-ResultChromeForScale `
+            -ResultState $ResultState `
+            -Factor $chromeFactor `
+            -PreserveLocation:$restoreToButtonAnchor
         $form.AccessibleName = 'DSH 截图翻译主卡'
         $form.PerformLayout()
     } finally {
@@ -4369,8 +4414,8 @@ function Restore-ResultMinimizedWindow {
     $form.Activate()
     [void][DshCapture.NativeMethods]::SetForegroundWindow($form.Handle)
     Write-Log -Message (
-        'Result restored from floating window for {0}; state={1}.' -f
-        $ResultState.Id, $form.WindowState
+        'Result restored from floating window for {0}; state={1}; bounds={2}; buttonAnchored={3}.' -f
+        $ResultState.Id, $form.WindowState, $form.Bounds, $restoreToButtonAnchor
     )
 }
 
@@ -5671,6 +5716,7 @@ function Show-ResultBubble {
         MinimizedBounds    = [System.Drawing.Rectangle]::Empty
         MinimizedMinimumSize = [System.Drawing.Size]::Empty
         MinimizedMaximumSize = [System.Drawing.Size]::Empty
+        MinimizeButtonOffset = [System.Drawing.Point]::Empty
         MinimizeButton     = $minimizeButton
         MaximizeButton     = $maximizeButton
         CloseButton        = $closeButton

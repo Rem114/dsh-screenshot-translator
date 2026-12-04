@@ -201,16 +201,21 @@ older hosts).
 
 The initial layout tries positions to the right, left, below, and above the
 selection, scores them to avoid covering the selection, and clamps the window to
-the virtual screen. The frameless window supports edge and corner resizing
-through `WM_NCHITTEST`. Rich-text controls hide system scrollbars so the result
-does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrolling
-continue to work. It remains one draggable window on both wide and narrow screens.
-Dragging the title while maximized restores the window beneath the pointer and
-continues the move. Minimizing swaps the same window to a draggable circular
-topmost Google Translate icon centered on the minimize button. Moving the icon does
-not change the saved restore bounds. A left-click restores the full window to its
-exact pre-minimize position and size, or restores it maximized when it was
-maximized. The right-click menu provides restore and close actions.
+the virtual screen. It first applies the size from the last completed manual
+window-edge drag, stored as DPI-independent `widthDip` and `heightDip` values in
+`result-window-state.json`; dimensions that no longer fit the current virtual
+screen are reduced before placement. The frameless window supports edge and
+corner resizing through `WM_NCHITTEST`. Rich-text controls hide system scrollbars
+so the result does not accumulate nested scroll tracks. Wheel, touchpad, and
+keyboard scrolling continue to work. It remains one draggable window on both wide
+and narrow screens. Dragging the title while maximized restores the window beneath
+the pointer and continues the move. Minimizing swaps the same window to a
+draggable circular topmost Google Translate icon centered exactly on the minimize
+button, including upper-corner layouts where the circle can overhang the screen
+edge. Moving the icon does not change the saved restore bounds. A left-click
+restores the full window to its exact pre-minimize position and size, or restores
+it maximized when it was maximized. The right-click menu provides restore and
+close actions.
 
 ## Control files
 
@@ -222,6 +227,9 @@ maximized. The right-click menu provides restore and close actions.
   Every matching sentinel present at that poll is deleted before the process exits.
 - `helper-config.json` is the persistent hotkey and bubble setting used at startup.
   The helper does not delete user configuration or unrelated state files.
+- `result-window-state.json` stores the last user-completed result-window size as
+  `widthDip` and `heightDip`. Internal splitter drags and programmatic layout
+  changes do not replace it.
 
 ## Automatic smoke test
 
@@ -328,10 +336,14 @@ result, and verifies through the actual child-window text that:
 - maximize changes to a restore control and returns to the original window size;
 - dragging a maximized title bar restores the original size and moves the window;
 - minimize replaces the full result with a 64-DIP topmost circular icon window,
-  scaled with the DPI and working area of the monitor containing the clicked
-  minimize button;
+  scaled with the DPI of the monitor containing the clicked minimize button;
+- the circular icon's center remains exactly on the minimize-button center when
+  the full result is tested in both upper-left and upper-right layouts, allowing
+  only the circle edge to overhang the screen;
 - moving the circular icon does not trigger its restore action, and a later
   synthesized button click restores the full window at its original pre-minimize bounds;
+- a completed manual window resize writes DPI-independent dimensions to
+  `result-window-state.json`, and a second screenshot opens at that saved size;
 - the icon window is a tabbable push-button with an accessible `谷歌翻译图标`
   label and restores with either Enter or a synthesized button click;
 - minimizing from a maximized window restores it as maximized;

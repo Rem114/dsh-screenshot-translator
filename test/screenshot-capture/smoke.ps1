@@ -715,17 +715,45 @@ public static class DshCaptureSmokeNative
         }
     }
 
+    public static NativeRect GetVirtualScreenBounds()
+    {
+        int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        return new NativeRect
+        {
+            Left = left,
+            Top = top,
+            Right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            Bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN)
+        };
+    }
+
     public static bool IsWindowInsideVirtualScreen(IntPtr window)
     {
         NativeRect rectangle;
         if (!GetWindowRect(window, out rectangle)) return false;
-        int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        int right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        int bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        return rectangle.Left >= left && rectangle.Top >= top
-            && rectangle.Right <= right && rectangle.Bottom <= bottom
-            && rectangle.Right > rectangle.Left && rectangle.Bottom > rectangle.Top;
+        NativeRect virtualRectangle = GetVirtualScreenBounds();
+        return rectangle.Left >= virtualRectangle.Left &&
+            rectangle.Top >= virtualRectangle.Top &&
+            rectangle.Right <= virtualRectangle.Right &&
+            rectangle.Bottom <= virtualRectangle.Bottom &&
+            rectangle.Right > rectangle.Left &&
+            rectangle.Bottom > rectangle.Top;
+    }
+
+    public static bool IsWindowCenterInsideVirtualScreen(IntPtr window)
+    {
+        NativeRect rectangle;
+        if (!GetWindowRect(window, out rectangle)) return false;
+        NativeRect virtualRectangle = GetVirtualScreenBounds();
+        long centerX = (long)rectangle.Left + rectangle.Right;
+        long centerY = (long)rectangle.Top + rectangle.Bottom;
+        return centerX >= 2L * virtualRectangle.Left &&
+            centerX <= 2L * virtualRectangle.Right &&
+            centerY >= 2L * virtualRectangle.Top &&
+            centerY <= 2L * virtualRectangle.Bottom &&
+            rectangle.Right > rectangle.Left &&
+            rectangle.Bottom > rectangle.Top;
     }
 
     public static bool HasAppWindowStyle(IntPtr window)
@@ -851,7 +879,8 @@ $summary = [ordered]@{
     dictionaryFirst = $false; animatedEllipsis = $false
     dictionaryRetainedOnModelFailure = $false
     dictionaryMergedAfterModel = $false; redundantDictionaryCanceled = $false
-    progressiveViewPreserved = $false
+    progressiveViewPreserved = $false; windowCornerIconCentered = $false
+    resultWindowSizePersisted = $false; resultWindowSizeReused = $false
 }
 
 try {
@@ -1235,20 +1264,12 @@ moving fast or doing something in a short time
             $minimizeFromMaximizedButtonBounds.Top +
                 $minimizeFromMaximizedButtonBounds.Bottom
         ) / 2.0
-        $minimizedHalfHeight = (
-            $maximizedMinimizedBounds.Bottom - $maximizedMinimizedBounds.Top
-        ) / 2.0
-        $expectedMinimizedCenterY = [Math]::Max(
-            $minimizedHalfHeight,
-            $minimizeFromMaximizedCenterY
-        )
         if ([Math]::Abs($maximizedMinimizedCenterX - $minimizeFromMaximizedCenterX) -gt 2 -or
-            [Math]::Abs($maximizedMinimizedCenterY - $expectedMinimizedCenterY) -gt 2) {
+            [Math]::Abs($maximizedMinimizedCenterY - $minimizeFromMaximizedCenterY) -gt 2) {
             throw (
-                'The floating icon was not button-centered with a top-edge clamp: iconCenter={0},{1}; buttonCenter={2},{3}; expectedCenterY={4}' -f
+                'The floating icon was not centered on the maximize-state minimize button: iconCenter={0},{1}; buttonCenter={2},{3}' -f
                 $maximizedMinimizedCenterX, $maximizedMinimizedCenterY,
-                $minimizeFromMaximizedCenterX, $minimizeFromMaximizedCenterY,
-                $expectedMinimizedCenterY
+                $minimizeFromMaximizedCenterX, $minimizeFromMaximizedCenterY
             )
         }
         $maximizedRestoreLogBefore = (Read-LogSafe $logPath).Length
@@ -1336,25 +1357,21 @@ moving fast or doing something in a short time
         $preMinimizeButtonCenterY = (
             $preMinimizeButtonBounds.Top + $preMinimizeButtonBounds.Bottom
         ) / 2.0
-        $expectedMinimizedCenterY = [Math]::Max(
-            ($minimizedHeight / 2.0),
-            $preMinimizeButtonCenterY
-        )
         if ($minimizedForeground -eq $resultWindow -or
             [Math]::Abs($minimizedCenterX - $preMinimizeButtonCenterX) -gt 2 -or
-            [Math]::Abs($minimizedCenterY - $expectedMinimizedCenterY) -gt 2 -or
+            [Math]::Abs($minimizedCenterY - $preMinimizeButtonCenterY) -gt 2 -or
             [Math]::Abs($minimizedWidth - $expectedMinimizedSize) -gt 2 -or
             [Math]::Abs($minimizedHeight - $expectedMinimizedSize) -gt 2 -or
             -not [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow) -or
             -not [DshCaptureSmokeNative]::HasTopMostStyle($resultWindow) -or
-            -not [DshCaptureSmokeNative]::IsWindowInsideVirtualScreen($resultWindow) -or
+            -not [DshCaptureSmokeNative]::IsWindowCenterInsideVirtualScreen($resultWindow) -or
             -not $minimizedText.Contains('谷歌翻译图标')) {
             throw (
-                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expectedButtonCenter={4},{5}; expectedCenterY={6}; expectedSize={7}; dpi={8}; foreground=0x{9:X}; text={10}' -f
+                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expectedButtonCenter={4},{5}; expectedSize={6}; dpi={7}; foreground=0x{8:X}; text={9}' -f
                 $minimizedBounds.Left, $minimizedBounds.Top,
                 $minimizedBounds.Right, $minimizedBounds.Bottom,
                 $preMinimizeButtonCenterX, $preMinimizeButtonCenterY,
-                $expectedMinimizedCenterY, $expectedMinimizedSize, $windowDpi,
+                $expectedMinimizedSize, $windowDpi,
                 $minimizedForeground.ToInt64(),
                 $minimizedText.Replace([Environment]::NewLine, ' | ')
             )
@@ -1599,6 +1616,148 @@ moving fast or doing something in a short time
         $summary.windowCaptionControls = $true
         $summary.floatingMinimizeWindow = $true
 
+        # Windows placed against either upper corner used to clamp the floating
+        # icon back inside the work area. Verify that the icon center remains on
+        # the minimize-button center in both directions.
+        $cornerDpiContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            $cornerWindowBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+            $cornerWindowWidth =
+                $cornerWindowBounds.Right - $cornerWindowBounds.Left
+            $cornerWindowHeight =
+                $cornerWindowBounds.Bottom - $cornerWindowBounds.Top
+            $virtualScreenBounds =
+                [DshCaptureSmokeNative]::GetVirtualScreenBounds()
+            $cornerCases = @(
+                [pscustomobject]@{
+                    Name = 'upper-left'
+                    X = $virtualScreenBounds.Left + 4
+                    Y = $virtualScreenBounds.Top + 4
+                },
+                [pscustomobject]@{
+                    Name = 'upper-right'
+                    X = $virtualScreenBounds.Right - $cornerWindowWidth - 4
+                    Y = $virtualScreenBounds.Top + 4
+                }
+            )
+            foreach ($cornerCase in $cornerCases) {
+                if (-not [DshCaptureSmokeNative]::MoveWindowKeepSize(
+                    $resultWindow,
+                    [int]$cornerCase.X,
+                    [int]$cornerCase.Y
+                )) {
+                    throw "Could not move the result window to $($cornerCase.Name)."
+                }
+                Wait-Until -Timeout $TimeoutSeconds -Description (
+                    "result window at $($cornerCase.Name)"
+                ) -Condition {
+                    $candidateCornerBounds =
+                        [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                    return (
+                        [Math]::Abs($candidateCornerBounds.Left - $cornerCase.X) -le 2 -and
+                        [Math]::Abs($candidateCornerBounds.Top - $cornerCase.Y) -le 2 -and
+                        [Math]::Abs(
+                            ($candidateCornerBounds.Right - $candidateCornerBounds.Left) -
+                            $cornerWindowWidth
+                        ) -le 2 -and
+                        [Math]::Abs(
+                            ($candidateCornerBounds.Bottom - $candidateCornerBounds.Top) -
+                            $cornerWindowHeight
+                        ) -le 2
+                    )
+                }
+                $cornerButtonBounds =
+                    [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+                        $resultWindow,
+                        '最小化'
+                    )
+                $cornerMinimizeLogBefore = (Read-LogSafe $logPath).Length
+                if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+                    $resultWindow,
+                    '最小化'
+                )) {
+                    throw "Could not minimize the result window at $($cornerCase.Name)."
+                }
+                Wait-Until -Timeout $TimeoutSeconds -Description (
+                    "minimized result at $($cornerCase.Name)"
+                ) -Condition {
+                    $currentLog = Read-LogSafe $logPath
+                    return $currentLog.Substring(
+                        [Math]::Min($cornerMinimizeLogBefore, $currentLog.Length)
+                    ).Contains(
+                        ('Result minimized to floating window for {0}; bounds=' -f $captureId)
+                    )
+                }
+                $cornerIconBounds =
+                    [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $cornerIconCenterX =
+                    ($cornerIconBounds.Left + $cornerIconBounds.Right) / 2.0
+                $cornerIconCenterY =
+                    ($cornerIconBounds.Top + $cornerIconBounds.Bottom) / 2.0
+                $cornerButtonCenterX =
+                    ($cornerButtonBounds.Left + $cornerButtonBounds.Right) / 2.0
+                $cornerButtonCenterY =
+                    ($cornerButtonBounds.Top + $cornerButtonBounds.Bottom) / 2.0
+                if ([Math]::Abs($cornerIconCenterX - $cornerButtonCenterX) -gt 2 -or
+                    [Math]::Abs($cornerIconCenterY - $cornerButtonCenterY) -gt 2 -or
+                    -not [DshCaptureSmokeNative]::IsWindowCenterInsideVirtualScreen(
+                        $resultWindow
+                    )) {
+                    throw (
+                        'Corner minimize-button centering failed at {0}: ' +
+                        'iconCenter={1},{2}; buttonCenter={3},{4}; iconBounds={5},{6}-{7},{8}'
+                    ) -f
+                        $cornerCase.Name,
+                        $cornerIconCenterX, $cornerIconCenterY,
+                        $cornerButtonCenterX, $cornerButtonCenterY,
+                        $cornerIconBounds.Left, $cornerIconBounds.Top,
+                        $cornerIconBounds.Right, $cornerIconBounds.Bottom
+                }
+                $cornerRestoreLogBefore = (Read-LogSafe $logPath).Length
+                if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+                    $resultWindow,
+                    '谷歌翻译图标'
+                )) {
+                    throw "Could not restore the result window at $($cornerCase.Name)."
+                }
+                Wait-Until -Timeout $TimeoutSeconds -Description (
+                    "restored corner result at $($cornerCase.Name)"
+                ) -Condition {
+                    $currentLog = Read-LogSafe $logPath
+                    return $currentLog.Substring(
+                        [Math]::Min($cornerRestoreLogBefore, $currentLog.Length)
+                    ).Contains(
+                        ('Result restored from floating window for {0}; state=' -f $captureId)
+                    )
+                }
+                Wait-Until -Timeout $TimeoutSeconds -Description (
+                    "corner restore bounds at $($cornerCase.Name)"
+                ) -Condition {
+                    $candidateCornerBounds =
+                        [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                    return (
+                        [Math]::Abs($candidateCornerBounds.Left - $cornerCase.X) -le 2 -and
+                        [Math]::Abs($candidateCornerBounds.Top - $cornerCase.Y) -le 2
+                    )
+                }
+            }
+            $summary.windowCornerIconCentered = $true
+        } finally {
+            if ($cornerDpiContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $cornerDpiContext
+                )
+            }
+        }
+        [void][DshCaptureSmokeNative]::MoveWindowKeepSize(
+            $resultWindow,
+            $restoredFromMinimizedBounds.Left,
+            $restoredFromMinimizedBounds.Top
+        )
+        Start-Sleep -Milliseconds 120
+
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '设置')) {
             throw 'Could not open the result interaction settings.'
         }
@@ -1809,9 +1968,17 @@ moving fast or doing something in a short time
             $summary.resultPreview = $fullPreviewPath
         }
 
+        $resizeTestDpiContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
         $beforeWindowResize = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
         $targetWidth = [Math]::Max(600, ($beforeWindowResize.Right - $beforeWindowResize.Left) - 40)
         $targetHeight = [Math]::Max(520, ($beforeWindowResize.Bottom - $beforeWindowResize.Top) + 30)
+        [void][DshCaptureSmokeNative]::SendMessageValue(
+            $resultWindow,
+            0x0231,
+            [IntPtr]::Zero,
+            [IntPtr]::Zero
+        )
         if (-not [DshCaptureSmokeNative]::ResizeWindow($resultWindow, $targetWidth, $targetHeight)) {
             throw 'Could not resize the unified result window.'
         }
@@ -1828,6 +1995,44 @@ moving fast or doing something in a short time
             ($afterWindowResize.Bottom - $afterWindowResize.Top) -ne $targetHeight) {
             throw 'The unified result window did not apply the requested size.'
         }
+        $resultWindowStatePath =
+            Join-Path $stateDir 'result-window-state.json'
+        [void][DshCaptureSmokeNative]::PostMessage(
+            $resultWindow,
+            0x0232,
+            [IntPtr]::Zero,
+            [IntPtr]::Zero
+        )
+        $resizeDpi = [DshCaptureSmokeNative]::GetDpiForWindow($resultWindow)
+        $expectedSavedWidthDip = [int][Math]::Round(
+            $targetWidth * 96.0 / [Math]::Max(96, $resizeDpi)
+        )
+        $expectedSavedHeightDip = [int][Math]::Round(
+            $targetHeight * 96.0 / [Math]::Max(96, $resizeDpi)
+        )
+        Wait-Until -Timeout $resizeWaitSeconds -Description 'persisted result window size file' -Condition {
+            [System.IO.File]::Exists($resultWindowStatePath)
+        }
+        $savedWindowState = [System.IO.File]::ReadAllText(
+            $resultWindowStatePath,
+            [System.Text.Encoding]::UTF8
+        ) | ConvertFrom-Json
+        if ([Math]::Abs([int]$savedWindowState.widthDip - $expectedSavedWidthDip) -gt 1 -or
+            [Math]::Abs([int]$savedWindowState.heightDip - $expectedSavedHeightDip) -gt 1) {
+            $sizeMismatchMessage = (
+                'Persisted result window size mismatch: saved={0}x{1} DIP; ' +
+                'expected={2}x{3} DIP; target={4}x{5} px; dpi={6}'
+            ) -f
+                $savedWindowState.widthDip,
+                $savedWindowState.heightDip,
+                $expectedSavedWidthDip,
+                $expectedSavedHeightDip,
+                $targetWidth,
+                $targetHeight,
+                $resizeDpi
+            throw $sizeMismatchMessage
+        }
+        $summary.resultWindowSizePersisted = $true
         if (-not [string]::IsNullOrWhiteSpace($SmallWindowPreviewPath)) {
             if (-not [DshCaptureSmokeNative]::ResizeWindow($resultWindow, 560, 420)) {
                 throw 'Could not resize the unified result window to its compact size.'
@@ -1878,6 +2083,25 @@ moving fast or doing something in a short time
             $beforeWindowResize.Right - $beforeWindowResize.Left,
             $beforeWindowResize.Bottom - $beforeWindowResize.Top
         )
+        Wait-Until -Timeout $resizeWaitSeconds -Description 'restored resize-test geometry' -Condition {
+            $restoredResizeBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+            return (
+                [Math]::Abs(
+                    ($restoredResizeBounds.Right - $restoredResizeBounds.Left) -
+                    ($beforeWindowResize.Right - $beforeWindowResize.Left)
+                ) -le 2 -and
+                [Math]::Abs(
+                    ($restoredResizeBounds.Bottom - $restoredResizeBounds.Top) -
+                    ($beforeWindowResize.Bottom - $beforeWindowResize.Top)
+                ) -le 2
+            )
+        }
+        if ($resizeTestDpiContext -ne [IntPtr]::Zero) {
+            [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                $resizeTestDpiContext
+            )
+        }
         $summary.windowResize = $true
         [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
 
@@ -2487,7 +2711,11 @@ moving fast or doing something in a short time
             $japaneseOriginalMarker
         )
         if ($previewScrolledLine -le $previewFirstVisibleLine) {
-            throw 'The pinned original text did not scroll with the mouse wheel.'
+            throw (
+                'The pinned original text did not scroll with the mouse wheel: ' +
+                'before={0}; after={1}' -f
+                $previewFirstVisibleLine, $previewScrolledLine
+            )
         }
         $originalHeightBeforeDrag = [DshCaptureSmokeNative]::GetDescendantHeightForText(
             $resultWindow,
@@ -2780,6 +3008,137 @@ moving fast or doing something in a short time
         }
         $summary.mainCloseButton = $true
         $summary.resultWindowClosedEvent = $true
+
+        # A later search must open at the size completed by the previous user
+        # drag rather than falling back to the built-in 980x760 layout.
+        $savedSizeCaptureId =
+            'saved-size-' + [Guid]::NewGuid().ToString('N')
+        $savedSizeOverlayCountBefore = [regex]::Matches(
+            (Read-LogSafe $logPath),
+            'Selection overlay opened over virtual screen').Count
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'capture-request.json') -Value (
+            [ordered]@{ id = $savedSizeCaptureId }
+        )
+        Wait-Until -Timeout $TimeoutSeconds -Description 'saved-size capture overlay' -Condition {
+            [regex]::Matches(
+                (Read-LogSafe $logPath),
+                'Selection overlay opened over virtual screen').Count -gt
+                $savedSizeOverlayCountBefore
+        }
+        $savedSizeLog = Read-LogSafe $logPath
+        $savedSizeOverlayMatches = [regex]::Matches(
+            $savedSizeLog,
+            'Selection overlay opened .*; hwnd=0x([0-9A-Fa-f]+)'
+        )
+        $savedSizeOverlay = [IntPtr]::new(
+            [Convert]::ToInt64(
+                $savedSizeOverlayMatches[$savedSizeOverlayMatches.Count - 1].Groups[1].Value,
+                16
+            )
+        )
+        $savedSizeStartPoint = ConvertTo-MouseLParam 90 90
+        $savedSizeEndPoint = ConvertTo-MouseLParam 360 250
+        $savedSizeDpiContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            [void][DshCaptureSmokeNative]::PostMessage(
+                $savedSizeOverlay, 0x0201, [IntPtr]1, $savedSizeStartPoint
+            )
+            Start-Sleep -Milliseconds 120
+            [void][DshCaptureSmokeNative]::PostMessage(
+                $savedSizeOverlay, 0x0200, [IntPtr]1, $savedSizeEndPoint
+            )
+            Start-Sleep -Milliseconds 120
+            [void][DshCaptureSmokeNative]::PostMessage(
+                $savedSizeOverlay, 0x0202, [IntPtr]0, $savedSizeEndPoint
+            )
+        } finally {
+            if ($savedSizeDpiContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $savedSizeDpiContext
+                )
+            }
+        }
+        $savedSizeCaptureLine = Read-NextProtocolLine $process $TimeoutSeconds
+        $savedSizeCapture = Test-JsonEvent `
+            -Line $savedSizeCaptureLine `
+            -ExpectedType 'capture'
+        if ([string]$savedSizeCapture.id -ne $savedSizeCaptureId) {
+            throw 'Saved-size capture id mismatch.'
+        }
+        $savedSizeResultPath = Join-Path $stateDir (
+            'result-{0}.json' -f $savedSizeCaptureId
+        )
+        Write-Utf8JsonAtomic -Path $savedSizeResultPath -Value ([ordered]@{
+            ok = $true
+            model = 'saved-size-model'
+            structured = [ordered]@{
+                sourceType = 'sentence'
+                recognizedText = 'Saved result window size.'
+                translationZh = '结果窗口沿用上次拖动后的尺寸。'
+                translationEn = ''
+                explanation = ''
+                words = @()
+                grammar = @()
+                collocations = @()
+                pitfalls = @()
+                markdown = ''
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'saved-size result window' -Condition {
+            (Read-LogSafe $logPath).Contains(
+                ('Result panes populated for {0}: mode=structured; layout=single;' -f
+                    $savedSizeCaptureId)
+            )
+        }
+        $savedSizeLog = Read-LogSafe $logPath
+        $savedSizeResultWindow = Get-WindowHandleFromLog $savedSizeLog (
+            'Result bubble opened for ' +
+            [Regex]::Escape($savedSizeCaptureId) +
+            '; hwnd=0x([0-9A-Fa-f]+)'
+        )
+        $savedSizeBoundsContext =
+            [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+        try {
+            $reusedWindowBounds =
+                [DshCaptureSmokeNative]::GetWindowBounds($savedSizeResultWindow)
+            $reusedWindowWidth =
+                $reusedWindowBounds.Right - $reusedWindowBounds.Left
+            $reusedWindowHeight =
+                $reusedWindowBounds.Bottom - $reusedWindowBounds.Top
+        } finally {
+            if ($savedSizeBoundsContext -ne [IntPtr]::Zero) {
+                [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
+                    $savedSizeBoundsContext
+                )
+            }
+        }
+        if ([Math]::Abs($reusedWindowWidth - $targetWidth) -gt 2 -or
+            [Math]::Abs($reusedWindowHeight - $targetHeight) -gt 2) {
+            throw (
+                'A new result did not reuse the previously saved window size: ' +
+                'actual={0}x{1}; expected={2}x{3}' -f
+                $reusedWindowWidth, $reusedWindowHeight,
+                $targetWidth, $targetHeight
+            )
+        }
+        $summary.resultWindowSizeReused = $true
+        $savedSizeClosedLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+            $savedSizeResultWindow,
+            '关闭'
+        )) {
+            throw 'Could not close the saved-size result window.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'closed saved-size result' -Condition {
+            -not [DshCaptureSmokeNative]::IsWindow($savedSizeResultWindow)
+        }
+        $savedSizeClosedEvent = Test-JsonEvent `
+            -Line (Read-NextProtocolLine $process $TimeoutSeconds) `
+            -ExpectedType 'result-window-closed'
+        if ([string]$savedSizeClosedEvent.id -ne $savedSizeCaptureId) {
+            throw 'Saved-size result close event id mismatch.'
+        }
 
         $cancelId = 'cancel-' + [Guid]::NewGuid().ToString('N')
         $overlayCountBefore = [regex]::Matches(

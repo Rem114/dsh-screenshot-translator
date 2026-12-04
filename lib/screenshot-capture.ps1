@@ -20,6 +20,7 @@ State files:
   capture-request.json   {"id":"request-id"} (optional host-initiated capture)
   helper-control.json    {"action":"exit"} or {"action":"hotkey","hotkey":"..."}
   helper-exit            Empty sentinel file (also accepts "exit" and "exit.control")
+  result-window-state.json  Last user-selected result width and height in DIP
   <id>.request.json      Metadata written after a successful selection
   result-<id>.json       Written by the host after analysis
 #>
@@ -52,6 +53,7 @@ $script:LogPath = Join-Path $script:StateDir 'helper.log'
 $script:ConfigPath = Join-Path $script:StateDir 'helper-config.json'
 $script:ControlPath = Join-Path $script:StateDir 'helper-control.json'
 $script:CaptureRequestPath = Join-Path $script:StateDir 'capture-request.json'
+$script:ResultWindowStatePath = Join-Path $script:StateDir 'result-window-state.json'
 
 $script:ShuttingDown = $false
 $script:ExitEmitted = $false
@@ -1799,10 +1801,119 @@ function Get-RectangleIntersectionArea {
     return [Int64](($right - $left) * ($bottom - $top))
 }
 
+function Get-ResultWindowPreferredSize {
+    param(
+        [System.Drawing.Rectangle]$VirtualBounds,
+        [System.Drawing.Point]$TargetPoint
+    )
+
+    $padding = 12
+    $availableWidth = [Math]::Max(320, $VirtualBounds.Width - (2 * $padding))
+    $availableHeight = [Math]::Max(360, $VirtualBounds.Height - (2 * $padding))
+    $defaultWidth = [Math]::Min(980, $availableWidth)
+    $defaultHeight = [Math]::Min(760, $availableHeight)
+    if (-not [System.IO.File]::Exists($script:ResultWindowStatePath)) {
+        return [pscustomobject]@{
+            Width = $defaultWidth
+            Height = $defaultHeight
+        }
+    }
+
+    $savedState = $null
+    try {
+        $savedState = Read-Utf8JsonFile -Path $script:ResultWindowStatePath
+    } catch {
+        Write-Log -Level WARN -Message (
+            'Could not read saved screenshot result window size; using the default size.'
+        ) -Exception $_.Exception
+    }
+    $widthDip = Get-ObjectPropertyAny `
+        -InputObject $savedState `
+        -Names @('widthDip', 'WidthDip')
+    $heightDip = Get-ObjectPropertyAny `
+        -InputObject $savedState `
+        -Names @('heightDip', 'HeightDip')
+    if ($null -eq $widthDip -or $null -eq $heightDip -or
+        [double]$widthDip -le 0 -or [double]$heightDip -le 0) {
+        return [pscustomobject]@{
+            Width = $defaultWidth
+            Height = $defaultHeight
+        }
+    }
+
+    $targetDpi = 0
+    try {
+        $targetDpi = [uint32][DshCapture.NativeMethods]::GetDpiForPoint(
+            $TargetPoint.X,
+            $TargetPoint.Y
+        )
+    } catch {
+        Write-Log -Level DEBUG -Message (
+            'Could not resolve the target DPI for the saved result window size.'
+        ) -Exception $_.Exception
+    }
+    $dpiScale = if ($targetDpi -gt 0) {
+        [double]$targetDpi / 96.0
+    } else {
+        1.0
+    }
+    $minimumWidth = [Math]::Min(560, $availableWidth)
+    $minimumHeight = [Math]::Min(420, $availableHeight)
+    $width = [Math]::Min(
+        $availableWidth,
+        [Math]::Max($minimumWidth, [int][Math]::Round($widthDip * $dpiScale))
+    )
+    $height = [Math]::Min(
+        $availableHeight,
+        [Math]::Max($minimumHeight, [int][Math]::Round($heightDip * $dpiScale))
+    )
+    return [pscustomobject]@{
+        Width = $width
+        Height = $height
+    }
+}
+
+function Save-ResultWindowPreferredSize {
+    param([System.Windows.Forms.Form]$Form)
+
+    if ($null -eq $Form -or $Form.IsDisposed -or
+        $Form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal -or
+        $Form.Width -lt 200 -or $Form.Height -lt 200) {
+        return
+    }
+    $dpi = if ($Form.IsHandleCreated) {
+        [uint32][DshCapture.NativeMethods]::GetDpiForWindow($Form.Handle)
+    } else {
+        [uint32]$Form.DeviceDpi
+    }
+    if ($dpi -eq 0) { $dpi = 96 }
+    $widthDip = [int][Math]::Round($Form.Width * 96.0 / $dpi)
+    $heightDip = [int][Math]::Round($Form.Height * 96.0 / $dpi)
+    $payload = [ordered]@{
+        version = 1
+        widthDip = $widthDip
+        heightDip = $heightDip
+        updatedAt = (Get-Date).ToString('o')
+    }
+    try {
+        Write-Utf8JsonFileAtomic -Path $script:ResultWindowStatePath -Value $payload
+        Write-Log -Message (
+            'Saved result window size: {0}x{1} DIP ({2}x{3} px at {4} DPI).' -f
+            $widthDip, $heightDip, $Form.Width, $Form.Height, $dpi
+        )
+    } catch {
+        Write-Log -Level WARN -Message (
+            'Could not save the screenshot result window size.'
+        ) -Exception $_.Exception
+    }
+}
+
 function Get-ResultCardLayout {
     param(
         [System.Drawing.Rectangle]$VirtualBounds,
-        [System.Drawing.Rectangle]$SelectionBounds
+        [System.Drawing.Rectangle]$SelectionBounds,
+        [int]$PreferredWidth = 0,
+        [int]$PreferredHeight = 0
     )
 
     $padding = 12
@@ -1815,10 +1926,18 @@ function Get-ResultCardLayout {
         $selection = [System.Drawing.Rectangle]::new($selectionPoint.X, $selectionPoint.Y, 1, 1)
     }
 
-    # A single, stable result window is easier to drag, close, and read than a
-    # translation card plus two independent side windows.
-    $groupWidth = [Math]::Min(980, $availableWidth)
-    $groupHeight = [Math]::Min(760, $availableHeight)
+    # Reuse the size of the user's last manual resize while keeping the current
+    # search-area-aware placement and screen containment.
+    $groupWidth = if ($PreferredWidth -gt 0) {
+        [Math]::Min($PreferredWidth, $availableWidth)
+    } else {
+        [Math]::Min(980, $availableWidth)
+    }
+    $groupHeight = if ($PreferredHeight -gt 0) {
+        [Math]::Min($PreferredHeight, $availableHeight)
+    } else {
+        [Math]::Min(760, $availableHeight)
+    }
 
     $candidates = @(
         [pscustomobject]@{ X = $selection.Right + $padding; Y = $selection.Top; Priority = 0 },
@@ -4134,14 +4253,23 @@ function Enter-ResultMinimizedState {
     } else {
         $workingArea.Top + $edgeMargin
     }
-    $miniX = [Math]::Min(
-        [Math]::Max($preferredX, $workingArea.Left + $edgeMargin),
-        $workingArea.Right - $miniWidth - $edgeMargin
-    )
-    $miniY = [Math]::Min(
-        [Math]::Max($preferredY, $workingArea.Top + $edgeMargin),
-        $workingArea.Bottom - $miniHeight - $edgeMargin
-    )
+    if ($null -ne $buttonCenter) {
+        # The minimize button is the source and destination of this transition.
+        # Keep the icon centered on that exact screen point even when it slightly
+        # overhangs a screen edge. Clamping it back inside the work area would
+        # move the icon away from the button in the upper corners.
+        $miniX = $buttonCenter.X - [int][Math]::Floor($miniWidth / 2.0)
+        $miniY = $buttonCenter.Y - [int][Math]::Floor($miniHeight / 2.0)
+    } else {
+        $miniX = [Math]::Min(
+            [Math]::Max($preferredX, $workingArea.Left + $edgeMargin),
+            $workingArea.Right - $miniWidth - $edgeMargin
+        )
+        $miniY = [Math]::Min(
+            [Math]::Max($preferredY, $workingArea.Top + $edgeMargin),
+            $workingArea.Bottom - $miniHeight - $edgeMargin
+        )
+    }
     $miniSize = [System.Drawing.Size]::new($miniWidth, $miniHeight)
 
     $form.SuspendLayout()
@@ -4888,7 +5016,22 @@ function Show-ResultBubble {
     if ($virtualBounds.Width -lt 1 -or $virtualBounds.Height -lt 1) {
         $virtualBounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
     }
-    $layout = Get-ResultCardLayout -VirtualBounds $virtualBounds -SelectionBounds $SelectionBounds
+    $selectionCenter = if ($SelectionBounds.IsEmpty) {
+        [System.Windows.Forms.Cursor]::Position
+    } else {
+        [System.Drawing.Point]::new(
+            [int][Math]::Round(($SelectionBounds.Left + $SelectionBounds.Right) / 2.0),
+            [int][Math]::Round(($SelectionBounds.Top + $SelectionBounds.Bottom) / 2.0)
+        )
+    }
+    $preferredWindowSize = Get-ResultWindowPreferredSize `
+        -VirtualBounds $virtualBounds `
+        -TargetPoint $selectionCenter
+    $layout = Get-ResultCardLayout `
+        -VirtualBounds $virtualBounds `
+        -SelectionBounds $SelectionBounds `
+        -PreferredWidth $preferredWindowSize.Width `
+        -PreferredHeight $preferredWindowSize.Height
     $mainBounds = $layout.Main
     $width = $mainBounds.Width
     $palette = Get-CardPalette
@@ -5883,6 +6026,14 @@ function Show-ResultBubble {
         Write-Log -Message "Closing result $($state.Id) from its minimized window."
         Close-ResultSideCards -ResultState $state
         $form.Close()
+    }.GetNewClosure())
+
+    $form.Add_UserResizeCompleted({
+        if ($form.IsDisposed -or $state.IsMinimized -or
+            $form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) {
+            return
+        }
+        Save-ResultWindowPreferredSize -Form $form
     }.GetNewClosure())
 
     $state.ResizeLogTimer.Interval = 250
@@ -7553,6 +7704,8 @@ namespace DshCapture
     {
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_NCHITTEST = 0x0084;
+        private const int WM_ENTERSIZEMOVE = 0x0231;
+        private const int WM_EXITSIZEMOVE = 0x0232;
         private const int VK_ESCAPE = 0x1B;
         private const int CS_DROPSHADOW = 0x00020000;
         private const int HTCLIENT = 1;
@@ -7568,6 +7721,9 @@ namespace DshCapture
         private float cornerRadius = 10.0f;
         private Color cardBorderColor = Color.FromArgb(220, 229, 240);
         private bool resizeEnabled = true;
+        private bool userWindowMoveActive = false;
+
+        public event EventHandler UserResizeCompleted;
 
         public ResultBubbleForm()
         {
@@ -7702,6 +7858,18 @@ namespace DshCapture
 
         protected override void WndProc(ref Message message)
         {
+            if (message.Msg == WM_ENTERSIZEMOVE && resizeEnabled &&
+                WindowState == FormWindowState.Normal)
+            {
+                userWindowMoveActive = true;
+            }
+            bool notifyResizeCompleted = message.Msg == WM_EXITSIZEMOVE &&
+                userWindowMoveActive && resizeEnabled &&
+                WindowState == FormWindowState.Normal;
+            if (message.Msg == WM_EXITSIZEMOVE)
+            {
+                userWindowMoveActive = false;
+            }
             if (message.Msg == WM_NCHITTEST && resizeEnabled &&
                 WindowState == FormWindowState.Normal)
             {
@@ -7727,6 +7895,11 @@ namespace DshCapture
                 return;
             }
             base.WndProc(ref message);
+            if (notifyResizeCompleted && !IsDisposed)
+            {
+                EventHandler handler = UserResizeCompleted;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
         }
     }
 

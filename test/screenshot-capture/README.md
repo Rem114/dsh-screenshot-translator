@@ -33,7 +33,16 @@ The helper polls the config and re-registers a changed `hotkey` without restarti
 It also applies lookup-mode and font-scale changes to open result windows. The
 result-window gear emits `{"type":"lookup-settings",...}` so the host can persist
 changes back into `settings.json` and `helper-config.json`.
-Every successful runtime re-registration also emits a `hotkey` event. A startup
+
+The footer has separate OCR and analysis model selectors. Either selector emits
+the complete pair below so the host can persist both settings and immediately
+rerun the affected capture:
+
+```json
+{"type":"model-settings","id":"capture-id","ocrProvider":"provider-a","ocrModel":"vision-a","analysisProvider":"provider-b","analysisModel":"text-b"}
+```
+
+Every successful hotkey re-registration also emits a `hotkey` event. A startup
 fallback is reported by `ready.hotkey`. Diagnostics are written only to
 `helper.log`; stdout contains only these event objects, one per line:
 
@@ -67,12 +76,27 @@ A structured success result has this shape:
 ```json
 {
   "ok": true,
-  "model": "vision-model",
+  "provider": "analysis-provider",
+  "model": "analysis-model",
+  "ocrProvider": "ocr-provider",
+  "ocrModel": "vision-model",
+  "analysisProvider": "analysis-provider",
+  "analysisModel": "analysis-model",
+  "revision": 2,
+  "lookupUrl": "http://127.0.0.1:PORT/dsh-screenshot-translator/word-lookup",
+  "wordLookup": {
+    "state": "deferred",
+    "url": "http://127.0.0.1:PORT/dsh-screenshot-translator/word-lookup"
+  },
+  "availableOcrModels": [],
+  "availableAnalysisModels": [],
   "markdown": "complete user-facing report",
   "structured": {
     "sourceLanguage": "en",
     "sourceType": "word | sentence | paragraph | mixed",
     "recognizedText": "source text",
+    "lookupUrl": "http://127.0.0.1:PORT/dsh-screenshot-translator/word-lookup",
+    "wordLookup": {"state": "deferred", "url": "http://127.0.0.1:PORT/dsh-screenshot-translator/word-lookup"},
     "translationZh": "Faithful, natural Chinese translation",
     "translationEn": "Simpler English rewrite; empty for Japanese and other non-English sources",
     "explanation": "One coherent Chinese paragraph covering meaning, context, tone, reference, usage, and likely misunderstandings",
@@ -96,12 +120,33 @@ A structured success result has this shape:
 }
 ```
 
-The host prompt asks the model to segment every independently understandable word
-or phrase in the recognized text, up to 60 entries. `word` keeps the source surface
-form and `dictionaryForm` supplies the lemma or Japanese dictionary form. The host
-uses that dictionary form to query imported Yomitan dictionaries before falling back
-to the model meaning. No-space Japanese, Chinese, and Korean entries are accepted
-without the English-only whitespace check.
+The analysis result keeps word definitions lazy. The word tab initially shows one
+short prompt and never renders the structured `words` array as a preloaded list.
+Hovering or selecting text posts to the host URL from `lookupUrl`,
+`wordLookup.url`, or `structured.wordLookup.url`:
+
+```json
+{"text":"quick","context":"The quick brown fox jumps over the lazy dog.","sourceLanguage":"en","provider":"analysis-provider","model":"analysis-model"}
+```
+
+The accepted success response contains either a singular `word` object, a `words`
+array, or both:
+
+```json
+{"ok":true,"state":"resolved","word":{...},"words":[{...}],"sourceLanguage":"en","provider":"analysis-provider","model":"analysis-model"}
+```
+
+The helper displays and caches the returned word per capture. A repeated lookup
+does not issue another request. If the host omits a lookup URL, older results still
+resolve from preloaded `structured.words` or `structured.lookupWords`. A lookup
+with no usable definition or model meaning shows a small recovery line rather than
+a generic not-found card.
+
+The model's contextual meaning always appears immediately below the native tag
+row. This remains true for a model-only word with no dictionary source or local
+dictionary hit. Part-of-speech and dictionary-source labels are native rounded,
+center-aligned pills on one left-aligned row. Compact headword and phonetic text
+sit above them, followed by the context meaning and any numbered dictionary senses.
 
 An error result remains:
 
@@ -112,24 +157,13 @@ An error result remains:
 When structured content exists, the helper uses one unified result window. A
 selectable original-text box stays pinned at the top. The lower area uses three
 tabs that share one large content area: **译文**, **单词释义**, and **意思拆解**.
-The word tab groups each word header, reading or IPA, part of speech, dictionary
-source, numbered dictionary meanings, and a small model context supplement. The
-meaning tab renders one coherent Chinese explanation. Japanese and other
+The meaning tab renders one coherent Chinese explanation. Japanese and other
 non-English sources suppress `translationEn` and never show an English rewrite.
 Only English sources may show the optional comprehensible-English paragraph. A
 streamed partial result can show the translation first while the other tabs are
-still being generated. Completed requests with no usable word or meaning content
-show an explicit failure reason instead of remaining in a loading state. If no
-meaningful structured content exists, the helper shows `structured.markdown`, then
-root `markdown`, then root `text` in the translation tab. All source text is
-escaped before plain-text or RTF rendering.
-
-The top original-text control remains selectable. Hovering an English word uses
-its character index to look up the matching structured entry, updates the word
-tab, and switches to that tab automatically. Selecting a word or phrase takes
-precedence and performs the same lookup. Matching is case-insensitive and
-punctuation-normalized, with a small inflection fallback for older stored results.
-A missed lookup keeps the selection and shows a clear `未找到匹配词条` notice.
+still being generated. If no meaningful structured content exists, the helper
+shows `structured.markdown`, then root `markdown`, then root `text` in the
+translation tab. All source text is escaped before plain-text or RTF rendering.
 
 The copy button uses the complete Markdown report when present and otherwise
 builds a plain-text report from all structured sections. Escape closes the unified
@@ -143,11 +177,20 @@ corners, a light system drop shadow, a small blue accent marker, and neutral ico
 buttons. No third-party visual assets are used.
 
 ```text
+[title]                                [gear][minimize][maximize][close]
 [original text, pinned at top]
 [译文] [单词释义] [意思拆解]
 [active tab content]
-[status]                   [复制全部]
+[status]                                     [复制全部]
+[OCR model selector] [analysis model selector]
 ```
+
+The settings gear and minimize control share one 46-by-44 caption-button geometry.
+The gear sits immediately left of minimize. Its interaction panel opens below the
+gear at the top-right. The footer exposes separate OCR and analysis quick-switch
+selectors, both sourced from `availableOcrModels` and `availableAnalysisModels`
+(with `ocrModels`, `analysisModels`, or legacy `availableModels` accepted for
+older hosts).
 
 The initial layout tries positions to the right, left, below, and above the
 selection, scores them to avoid covering the selection, and clamps the window to
@@ -187,14 +230,17 @@ character inside `使っている` resolves to one text element, a dictionary-ba
 negative form `使わず` takes priority over its shorter fallback segments, the
 verb stem `渡さ` wins over the kana suffix `さ`, an unsegmented Japanese fallback
 stays on one text element, and English word fallback remains unchanged. It also
-builds the result-window model menu and verifies that selecting another model
-emits the expected `model-settings` protocol event.
+builds both result-window model menus and verifies that selecting either role
+emits one `model-settings` event containing the capture id and both complete
+provider/model pairs. It also verifies that selecting the already active pair is a
+status-preserving no-op, model changes cancel in-flight lookup generation, and a
+stale completed lookup is discarded without entering the cache.
 
-Run the protocol, control-file, and restart test:
+Run the protocol, control-file, and restart test with a bounded timeout:
 
 ```powershell
 powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
-  -File .\test\screenshot-capture\smoke.ps1
+  -File .\test\screenshot-capture\smoke.ps1 -TimeoutSeconds 60
 ```
 
 It parses the helper with the Windows PowerShell 5.1 parser, launches the real
@@ -213,13 +259,17 @@ To also exercise the real overlay and structured card UI:
 
 ```powershell
 powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
-  -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi
+  -File .\test\screenshot-capture\smoke.ps1 -ExerciseUi -TimeoutSeconds 60
 ```
 
-Add `-WordPreviewPath <file.png>` to capture the active word tab, including the
-Yomitan-style headword hierarchy, part-of-speech tags, a rounded center-aligned
-dictionary-source pill on the same left-aligned row, numbered senses, examples,
-and model context supplement, before the remaining interaction checks run.
+`smoke.ps1` starts `lookup-server.ps1` on loopback for the UI run. The fixture
+records each POST body and returns dictionary-backed, model-only, successful miss,
+HTTP 503 JSON-error, and dropped-connection cases.
+
+Add `-WordPreviewPath <file.png>` to capture the initial lazily loaded word tab.
+The later selected-word checks capture the Yomitan-style headword hierarchy,
+center-aligned native part-of-speech and dictionary-source pills on one left row,
+the model context meaning immediately below them, numbered senses, and examples.
 `-JapaneseWordPreviewPath <file.png>` captures the Japanese lookup used to verify
 separate example and translation lines.
 `-ResultFontScale 160` runs the same UI checks at the maximum supported size.
@@ -233,46 +283,66 @@ result, and verifies through the actual child-window text that:
 - only one top-level result window is created;
 - `recognizedText` appears in the pinned original area at the top;
 - `translationZh` and the three tab labels appear in the same window;
-- `structured.words` reaches the word tab with a Yomitan-style headword and
-  reading pair, inline part-of-speech tags, a single rounded dictionary-source
-  pill immediately after them, numbered senses, dictionary meanings, examples,
-  and model context supplement;
+- the initial word tab shows only its lightweight prompt and preloads no definition;
+- hover and selection POST the exact `{text,context,sourceLanguage,provider,model}`
+  body to the result lookup URL and render the returned word asynchronously;
+- the returned model context meaning appears above dictionary senses and remains
+  visible for a model-only response with no local dictionary source;
+- part-of-speech and dictionary-source labels render as native rounded pills on one
+  left-aligned row;
+- repeated lookup of the same word uses cache without another POST;
+- successful miss responses are cached, while HTTP and transport failures show
+  their server/client message and remain retryable;
+- a model-only meaning is rendered once even when older responses also repeat it
+  in `meaningsZh`;
+- changing either model or receiving a new result revision cancels the current
+  lookup generation and ignores stale responses;
+- selecting the already active model leaves the status unchanged;
+- legacy preloaded `lookupWords` still resolves when a result has no lookup URL;
+- `rerunError` and terminal `phase` values replace partial loading copy with a
+  visible failed, timed-out, or cancelled status;
+- closing the result emits `result-window-closed` with the capture id;
 - `structured.explanation` reaches the meaning tab as one coherent paragraph;
 - an English result may show comprehensible English, while a Japanese result keeps
   the meaning tab Chinese-only even if `translationEn` is present in the JSON;
-- a completed empty word request shows its failure reason instead of the
-  “词义还在整理中…” loading copy;
+- a completed result with deferred lookup leaves the lightweight prompt instead of
+  a “词义还在整理中…” loading state;
 - the original-text pane scrolls with the mouse wheel and its drag handle changes
   the pane height;
 - long translation and word content remain reachable with hidden scrollbars;
-- the upper-right minimize, maximize, and close controls render as one aligned
-  caption group, while the settings gear sits at the lower-left edge;
+- the settings gear, minimize, maximize, and close controls share one aligned
+  46-by-44 caption geometry, with the gear immediately left of minimize;
 - maximize changes to a restore control and returns to the original window size;
 - dragging a maximized title bar restores the original size and moves the window;
 - minimize replaces the full result with a 64-DIP topmost circular icon window,
-  scaled with the monitor DPI at the result window's original position;
-- dragging moves the circular icon without triggering its restore click, and a
-  later click restores the full window at the icon's current position;
+  scaled with the DPI and working area of the monitor containing the clicked
+  minimize button;
+- moving the circular icon does not trigger its restore action, and a later
+  synthesized button click restores the full window at the icon's current position;
 - the icon window is a tabbable push-button with an accessible `谷歌翻译图标`
-  label and restores with either Enter or a physical left-click;
+  label and restores with either Enter or a synthesized button click;
 - minimizing from a maximized window restores it as maximized;
 - a result-file update received while minimized leaves the icon compact and does
   not reactivate it;
 - the minimized icon does not expose resize edges;
-- the result settings panel opens above the lower-left gear without crossing the
-  footer, and the gear does not overlap the status or model text;
+- the result settings panel opens below the top-right gear and stays inside the
+  result window;
 - the result settings panel toggles hover and selection lookup independently,
   shows both modes can coexist, and emits persisted font-scale changes;
+- the smoke parks the pointer and drains hover intent before asserting that the
+  lazy word tab is initially empty;
+- the smoke allocates unused function hotkeys dynamically, avoids stale pointer
+  input around physical actions, and checks that both restart `ready` events keep
+  the updated hotkey;
 - the result layout remains usable at 130% and 160% font sizes and at the compact
   supported window size;
 - selecting text in the top original control updates the word tab, including a
   clear unmatched-word notice and then a matched word entry;
 - selecting the Japanese verb stem `渡さ` keeps a two-character range and matches
   the dictionary entry supplied in the structured lookup data;
-- the result toolbar includes an enabled offline speech button when a word is
-  available;
-- the footer model selector is enabled when the result includes a vision-model
-  catalog and displays the current model;
+- the result toolbar enables offline speech only after a word is selected;
+- separate footer OCR and analysis selectors are enabled from their catalogs and
+  display the current provider/model pairs;
 - switching tabs keeps the pinned original and does not open additional windows;
 - the unified window fits inside the virtual screen on wide and narrow inputs;
 - the layout function always returns one `single` rectangle;
@@ -290,10 +360,10 @@ contents, or drag feel through synthetic input. Those remain manual checks.
    virtual screen.
 3. With a structured result, confirm the original text is pinned at the top and the
    translation, word meanings, and meaning breakdown all open in the same window.
-4. Hover several words in the top original text and drag-select a word and a phrase.
-   Confirm the window automatically switches to **单词释义**, matched entries show
-   their own details, and an unmatched selection displays the explicit not-found
-   notice.
+4. Confirm the word tab starts with only its lookup prompt. Hover and select several
+   words. Verify the asynchronous response appears, the model context meaning sits
+   directly below the native tag row, repeated words come from cache, and a miss is
+   a quiet one-line recovery message.
 5. With a markdown-only or text-only result, confirm the full fallback text appears
    in **译文** and no stale word or meaning tabs remain.
 6. Drag the unified window. Confirm it stays on the virtual screen and that no
@@ -310,8 +380,9 @@ contents, or drag feel through synthetic input. Those remain manual checks.
    window. Repeat minimization from the taskbar while maximized.
 9. Create result windows on two monitors, minimize both, and confirm each circle
    appears on its original monitor and can be dragged independently.
-10. Open and close the lower-left settings gear. Confirm the interaction panel
-    appears above it and remains fully inside the window at compact sizes.
+10. Open and close the top-right settings gear. Confirm it has the same size and
+    baseline as minimize, sits immediately left of it, and opens its panel below
+    without crossing the footer at compact sizes.
 11. Confirm **复制全部** copies the complete Markdown report, or the complete
     structured plain-text report when structured Markdown is absent. Paste into a
     plain-text editor and compare all source, translation, word, meaning,

@@ -14,19 +14,19 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 
 - Global hotkey screenshot capture with a custom hotkey recorder.
 - One result window with pinned, selectable source text and three tabs: **译文**, **单词释义**, and **意思拆解**.
-- Vision OCR and translation through the DSH model catalog. No separate API key is stored by this plugin.
+- Vision OCR and translation through the DSH model catalog. No separate API key is stored by this plugin. Settings let you choose an image-capable OCR model separately from the analysis model used for translation, context meanings, and explanations.
 - Language-aware local lookup for Yomitan and Yomitan-format dictionaries.
 - Word definitions use a Yomitan-style visual hierarchy for headwords, readings, part-of-speech and dictionary tags, numbered senses, definitions, examples, and translation provenance, with Japanese-aware system fonts. Dictionary sources use a dedicated rounded, center-aligned pill immediately after the left-aligned part-of-speech tag. Japanese examples and Chinese translations retain the source dictionary's two-line structure.
 - Built-in ECDICT English-to-Chinese dictionary, imported into SQLite on first use.
 - Japanese dictionary-form lookup and script-based language fallback.
 - Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.
-- Dictionary words fall back into the result view when the model returns an empty word list, without a false partial-analysis warning.
+- Initial captures produce translation and the meaning breakdown without preloading word definitions. Hovering or selecting a word performs an on-demand lookup and shows the analysis model's context-specific meaning first. A local dictionary entry follows when available, and the model meaning is still shown when no dictionary matches.
 - A speech button that uses an installed offline Windows voice and prefers the dictionary reading for the current word.
 - Recent translations open in a compact right-side drawer with the list and full result scrolling inside it.
 - Model changes in settings save immediately for the next capture.
-- The model label in the result footer opens a provider-grouped quick-switch menu for future captures.
+- Separate OCR and analysis model buttons in the result footer. Switching OCR immediately runs OCR again on the current capture; switching analysis immediately regenerates its translation and meaning breakdown from the recognized text.
 - Hover lookup and selection lookup controls that can work together.
-- Result font scaling from 80% to 160%, with a lower-left settings gear and standard minimize, maximize or restore, and close controls at the upper-right. Minimizing leaves a draggable circular Google Translate icon at the result window's original upper-left position; click it to restore the result or right-click for restore and close actions. Dragging a maximized window's title restores it under the pointer.
+- Result font scaling from 80% to 160%, with the settings gear and standard minimize, maximize or restore, and close controls aligned at matching sizes in the upper-right. Minimizing leaves a draggable circular Google Translate icon centered on the minimize button you just clicked; click it to restore the result or right-click for restore and close actions. Dragging a maximized window's title restores it under the pointer.
 - Rounded iOS-style controls, resizable result window, hidden system scrollbars, and wheel or keyboard scrolling.
 - Editable personal prompt rules while preserving the fixed JSON schema and screenshot prompt-injection guard.
 - Recent translation history stored as text without retaining screenshots.

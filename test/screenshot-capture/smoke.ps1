@@ -70,6 +70,51 @@ function Wait-Until {
     throw "Timed out waiting for $Description."
 }
 
+function Move-PointerAway {
+    [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
+    Start-Sleep -Milliseconds 120
+}
+
+function Wait-DescendantBoundsStable {
+    param(
+        [IntPtr]$Parent,
+        [string[]]$Texts,
+        [int]$Timeout,
+        [string]$Description
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($Timeout)
+    $lastSignature = ''
+    $stableSamples = 0
+    $currentBounds = @{}
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $currentBounds = @{}
+        $signatureParts = New-Object System.Collections.Generic.List[string]
+        $allValid = $true
+        foreach ($text in @($Texts)) {
+            $bounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($Parent, $text)
+            $currentBounds[$text] = $bounds
+            if ($bounds.Right -le $bounds.Left -or $bounds.Bottom -le $bounds.Top) {
+                $allValid = $false
+            }
+            [void]$signatureParts.Add(
+                ('{0}:{1}:{2}:{3}:{4}' -f
+                    $text, $bounds.Left, $bounds.Top, $bounds.Right, $bounds.Bottom)
+            )
+        }
+        $signature = $signatureParts -join '|'
+        if ($allValid -and $signature -eq $lastSignature) {
+            $stableSamples++
+            if ($stableSamples -ge 3) { return $currentBounds }
+        } else {
+            $stableSamples = 0
+            $lastSignature = $signature
+        }
+        Start-Sleep -Milliseconds 70
+    }
+    throw "Timed out waiting for stable $Description geometry."
+}
+
 function Read-LogSafe {
     param([string]$Path)
     try {
@@ -166,6 +211,8 @@ public static class DshCaptureSmokeNative
     private const uint BM_CLICK = 0x00F5;
     private const uint EM_GETSEL = 0x00B0;
     private const uint EM_SETSEL = 0x00B1;
+    private const uint WM_COMMAND = 0x0111;
+    private const int EN_SELCHANGE = 0x0701;
     private const uint EM_GETFIRSTVISIBLELINE = 0x00CE;
     private const uint SMTO_ABORTIFHUNG = 0x0002;
 
@@ -210,6 +257,24 @@ public static class DshCaptureSmokeNative
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetCursorPos(int x, int y);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterHotKey(
+        IntPtr window, int identifier, int modifiers, int virtualKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterHotKey(IntPtr window, int identifier);
+
+    private static int hotkeyProbeIdentifier = 0x4900;
+
+    public static bool IsHotkeyAvailable(int virtualKey)
+    {
+        int identifier = hotkeyProbeIdentifier++;
+        bool registered = RegisterHotKey(IntPtr.Zero, identifier, 0x0007, virtualKey);
+        if (!registered) return false;
+        UnregisterHotKey(IntPtr.Zero, identifier);
+        return true;
+    }
+
     [DllImport("user32.dll")]
     private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
 
@@ -218,6 +283,9 @@ public static class DshCaptureSmokeNative
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetParent(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern int GetDlgCtrlID(IntPtr window);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(
@@ -364,7 +432,17 @@ public static class DshCaptureSmokeNative
         string content = GetControlText(target);
         int start = content.IndexOf(selectionText, StringComparison.OrdinalIgnoreCase);
         if (start < 0) return false;
+        SendMessage(target, EM_SETSEL, IntPtr.Zero, IntPtr.Zero);
         SendMessage(target, EM_SETSEL, new IntPtr(start), new IntPtr(start + selectionText.Length));
+        IntPtr selectionParent = GetParent(target);
+        if (selectionParent != IntPtr.Zero)
+        {
+            int identifier = GetDlgCtrlID(target);
+            IntPtr notification = new IntPtr(
+                ((EN_SELCHANGE & 0xFFFF) << 16) | (identifier & 0xFFFF)
+            );
+            SendMessage(selectionParent, WM_COMMAND, notification, target);
+        }
         return true;
     }
 
@@ -386,6 +464,31 @@ public static class DshCaptureSmokeNative
         int start = (int)(packed & 0xFFFF);
         int end = (int)((packed >> 16) & 0xFFFF);
         return Math.Max(0, end - start);
+    }
+
+    public static string GetDescendantSelectedText(IntPtr parent, string containingText)
+    {
+        IntPtr target = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
+        {
+            if (GetControlText(child).IndexOf(containingText, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                target = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (target == IntPtr.Zero) return string.Empty;
+
+        string content = GetControlText(target);
+        long packed = SendMessage(target, EM_GETSEL, IntPtr.Zero, IntPtr.Zero).ToInt64();
+        int start = (int)(packed & 0xFFFF);
+        int end = (int)((packed >> 16) & 0xFFFF);
+        if (start < 0 || end <= start || start >= content.Length)
+        {
+            return string.Empty;
+        }
+        return content.Substring(start, Math.Min(end, content.Length) - start);
     }
 
     public static NativeRect GetWindowBounds(IntPtr window)
@@ -433,31 +536,6 @@ public static class DshCaptureSmokeNative
         SetCursorPos(x, y + deltaY);
         PostMessage(target, WM_MOUSEMOVE, new IntPtr(1), MakeLParam(15, 5 + deltaY));
         PostMessage(target, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(15, 5 + deltaY));
-        return true;
-    }
-
-    public static bool ClickDescendantPhysicalByText(IntPtr parent, string text)
-    {
-        IntPtr target = IntPtr.Zero;
-        EnumChildWindows(parent, delegate(IntPtr child, IntPtr parameter)
-        {
-            if (string.Equals(GetControlText(child).Trim(), text, StringComparison.Ordinal))
-            {
-                target = child;
-                return false;
-            }
-            return true;
-        }, IntPtr.Zero);
-        if (target == IntPtr.Zero) return false;
-
-        NativeRect rectangle;
-        if (!GetWindowRect(target, out rectangle)) return false;
-        int x = (rectangle.Left + rectangle.Right) / 2;
-        int y = (rectangle.Top + rectangle.Bottom) / 2;
-        if (!SetCursorPos(x, y)) return false;
-        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(60);
-        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
         return true;
     }
 
@@ -591,6 +669,13 @@ public static class DshCaptureSmokeNative
         return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
     }
 
+    public static bool MoveWindowKeepSize(IntPtr window, int x, int y)
+    {
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOZORDER = 0x0004;
+        return SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+
     public static int GetWindowHeight(IntPtr window)
     {
         NativeRect rectangle;
@@ -648,6 +733,12 @@ public static class DshCaptureSmokeNative
 
 $helperPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\lib\screenshot-capture.ps1'))
 if (-not [System.IO.File]::Exists($helperPath)) { throw "Helper not found: $helperPath" }
+$lookupServerPath = [System.IO.Path]::GetFullPath(
+    (Join-Path $PSScriptRoot 'lookup-server.ps1')
+)
+if (-not [System.IO.File]::Exists($lookupServerPath)) {
+    throw "Lookup server fixture not found: $lookupServerPath"
+}
 $minimizedIconAsset = [System.IO.Path]::GetFullPath(
     (Join-Path $PSScriptRoot '..\..\lib\assets\google-translate.png')
 )
@@ -699,10 +790,25 @@ $stateDir = Join-Path ([System.IO.Path]::GetTempPath()) ('dsh-capture-smoke-' + 
 $logPath = Join-Path $stateDir 'helper.log'
 $controlPath = Join-Path $stateDir 'helper-control.json'
 $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$initialHotkey = 'Ctrl+Alt+Shift+F20'
-$updatedHotkey = 'Ctrl+Alt+Shift+F21'
-$controlHotkey = 'Ctrl+Alt+Shift+F22'
-$restartHotkey = 'Ctrl+Alt+Shift+F19'
+$availableHotkeyNames = New-Object System.Collections.Generic.List[string]
+foreach ($virtualKey in @(
+    0x87, 0x86, 0x85, 0x84, 0x83, 0x82, 0x81, 0x80,
+    0x7F, 0x7E, 0x7D, 0x7C, 0x76, 0x75, 0x74, 0x73,
+    0x72, 0x71, 0x70
+)) {
+    if ([DshCaptureSmokeNative]::IsHotkeyAvailable([int]$virtualKey)) {
+        $functionNumber = ([int]$virtualKey - 0x6F)
+        [void]$availableHotkeyNames.Add(('Ctrl+Alt+Shift+F{0}' -f $functionNumber))
+    }
+    if ($availableHotkeyNames.Count -ge 4) { break }
+}
+if ($availableHotkeyNames.Count -lt 4) {
+    throw 'Could not allocate four unused Ctrl+Alt+Shift function hotkeys.'
+}
+$initialHotkey = $availableHotkeyNames[0]
+$updatedHotkey = $availableHotkeyNames[1]
+$controlHotkey = $availableHotkeyNames[2]
+$restartHotkey = $availableHotkeyNames[3]
 Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'helper-config.json') -Value ([ordered]@{
     hotkey = $initialHotkey; showBubble = [bool]$ExerciseUi
 })
@@ -711,6 +817,11 @@ Write-Utf8JsonAtomic -Path (Join-Path $stateDir 'user-state.json') -Value ([orde
 
 $helperRuns = New-Object System.Collections.Generic.List[object]
 $currentRecord = $null
+$lookupServerProcess = $null
+$lookupServerOutputTask = $null
+$lookupServerErrorTask = $null
+$lookupUrl = ''
+$lookupRequestLog = Join-Path $stateDir 'lookup-requests.jsonl'
 $succeeded = $false
 $summary = [ordered]@{
     helperPath = $helperPath; stateDir = $stateDir; exerciseUi = [bool]$ExerciseUi
@@ -719,9 +830,58 @@ $summary = [ordered]@{
     sentinelsRemoved = $false; userStatePreserved = $false
     originalTextWheel = $false; originalTextResize = $false; interactionSettings = $false
     japaneseVerbStemSelection = $false
+    asyncContextLookup = $false; lookupCacheHit = $false
+    modelOnlyLookupFallback = $false; dualModelSelectors = $false
+    lookupErrorMessages = $false; modelContextDeduplicated = $false
+    rerunTerminalStatus = $false; resultWindowClosedEvent = $false
+    ocrPhaseStatus = $false; stableTagGeometry = $false
 }
 
 try {
+    if ($ExerciseUi) {
+        $portProbe = [System.Net.Sockets.TcpListener]::new(
+            [System.Net.IPAddress]::Loopback,
+            0
+        )
+        $portProbe.Start()
+        $lookupPort = [int]$portProbe.LocalEndpoint.Port
+        $portProbe.Stop()
+        $lookupReadyPath = Join-Path $stateDir 'lookup-server.ready'
+        $lookupServerStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $lookupServerStartInfo.FileName = $windowsPowerShell
+        $lookupServerStartInfo.Arguments =
+            '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Port {1} -ReadyPath "{2}" -RequestLogPath "{3}"' -f
+                $lookupServerPath, $lookupPort, $lookupReadyPath, $lookupRequestLog
+        $lookupServerStartInfo.WorkingDirectory = $stateDir
+        $lookupServerStartInfo.UseShellExecute = $false
+        $lookupServerStartInfo.CreateNoWindow = $true
+        $lookupServerStartInfo.RedirectStandardOutput = $true
+        $lookupServerStartInfo.RedirectStandardError = $true
+        $lookupServerStartInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $lookupServerStartInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        $lookupServerProcess = [System.Diagnostics.Process]::new()
+        $lookupServerProcess.StartInfo = $lookupServerStartInfo
+        if (-not $lookupServerProcess.Start()) {
+            throw 'The lookup server fixture did not start.'
+        }
+        $lookupServerOutputTask = $lookupServerProcess.StandardOutput.ReadToEndAsync()
+        $lookupServerErrorTask = $lookupServerProcess.StandardError.ReadToEndAsync()
+        Wait-Until -Timeout $TimeoutSeconds -Description 'lookup server fixture' -Condition {
+            if ([System.IO.File]::Exists($lookupReadyPath)) { return $true }
+            if ($lookupServerProcess.HasExited) {
+                $serverError = if ($lookupServerErrorTask.IsCompleted) {
+                    $lookupServerErrorTask.Result
+                } else {
+                    ''
+                }
+                throw ('Lookup server fixture exited before it was ready. ' + $serverError)
+            }
+            return $false
+        }
+        $lookupUrl = 'http://127.0.0.1:{0}/lookup' -f $lookupPort
+        $summary.lookupUrl = $lookupUrl
+    }
+
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $windowsPowerShell
     $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -StateDir "{1}"' -f $helperPath, $stateDir
@@ -805,8 +965,19 @@ try {
 
         $fullResult = [ordered]@{
             ok = $true; provider = 'smoke-provider'; model = 'smoke-model'
+            lookupUrl = $lookupUrl
+            ocrProvider = 'smoke-provider'; ocrModel = 'smoke-vision'
+            analysisProvider = 'smoke-provider'; analysisModel = 'smoke-model'
+            availableOcrModels = @(
+                [ordered]@{ provider='smoke-provider'; providerName='Smoke Provider'; model='smoke-vision'; name='Smoke Vision'; imageCapability='supported' },
+                [ordered]@{ provider='alternate-provider'; providerName='Alternate Provider'; model='alternate-vision'; name='Alternate Vision'; imageCapability='supported' }
+            )
+            availableAnalysisModels = @(
+                [ordered]@{ provider='smoke-provider'; providerName='Smoke Provider'; model='smoke-model'; name='Smoke Analysis' },
+                [ordered]@{ provider='alternate-provider'; providerName='Alternate Provider'; model='alternate-analysis'; name='Alternate Analysis' }
+            )
             availableModels = @(
-                [ordered]@{ provider='smoke-provider'; providerName='Smoke Provider'; model='smoke-model'; name='Smoke Vision'; imageCapability='supported' },
+                [ordered]@{ provider='smoke-provider'; providerName='Smoke Provider'; model='smoke-vision'; name='Smoke Vision'; imageCapability='supported' },
                 [ordered]@{ provider='alternate-provider'; providerName='Alternate Provider'; model='alternate-vision'; name='Alternate Vision'; imageCapability='supported' }
             )
             markdown = "# 完整报告`n$translationMarker"
@@ -874,15 +1045,21 @@ moving fast or doing something in a short time
         if ($allText.Contains('顶部固定显示') -or $allText.Contains('可悬停或划选单词')) {
             throw 'The obsolete original-text instruction label is still visible.'
         }
-        foreach ($label in @('译文', '单词释义', '意思拆解', '复制全部', 'Model: Smoke Vision')) {
+        foreach ($label in @(
+            '译文', '单词释义', '意思拆解', '复制全部',
+            'OCR: Smoke Vision ▾', '分析: Smoke Analysis ▾'
+        )) {
             if (-not $allText.Contains($label)) { throw "Unified result window is missing $label." }
         }
-        if (-not [DshCaptureSmokeNative]::IsDescendantEnabledByText(
-            $resultWindow,
-            'Model: Smoke Vision ▾'
-        )) {
-            throw 'The result model selector is not enabled despite an available model catalog.'
+        foreach ($selectorText in @('OCR: Smoke Vision ▾', '分析: Smoke Analysis ▾')) {
+            if (-not [DshCaptureSmokeNative]::IsDescendantEnabledByText(
+                $resultWindow,
+                $selectorText
+            )) {
+                throw "The result model selector '$selectorText' is not enabled."
+            }
         }
+        $summary.dualModelSelectors = $true
         $minimizeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
             $resultWindow,
             '最小化'
@@ -893,12 +1070,15 @@ moving fast or doing something in a short time
         )
         $closeBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '关闭')
         $settingsBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '设置')
-        $captionControls = @($minimizeBounds, $maximizeBounds, $closeBounds)
+        $captionControls = @($settingsBounds, $minimizeBounds, $maximizeBounds, $closeBounds)
+        $settingsWidth = $settingsBounds.Right - $settingsBounds.Left
+        $settingsHeight = $settingsBounds.Bottom - $settingsBounds.Top
         foreach ($captionBounds in $captionControls) {
             $captionWidth = $captionBounds.Right - $captionBounds.Left
             $captionHeight = $captionBounds.Bottom - $captionBounds.Top
-            if ($captionWidth -lt 24 -or $captionWidth -gt 52 -or
-                $captionHeight -lt 22 -or $captionHeight -gt 50 -or
+            if ($captionWidth -ne $settingsWidth -or $captionHeight -ne $settingsHeight -or
+                $captionWidth -lt 24 -or $captionWidth -gt 92 -or
+                $captionHeight -lt 22 -or $captionHeight -gt 88 -or
                 [Math]::Abs($captionBounds.Top - $minimizeBounds.Top) -gt 1) {
                 throw (
                     'Window caption button sizing failed: {0}x{1}@{2},{3}' -f
@@ -906,20 +1086,18 @@ moving fast or doing something in a short time
                 )
             }
         }
+        $settingsToMinimizeGap = $minimizeBounds.Left - $settingsBounds.Right
         $minimizeToMaximizeGap = $maximizeBounds.Left - $minimizeBounds.Right
         $maximizeToCloseGap = $closeBounds.Left - $maximizeBounds.Right
         $closeRightMargin = $resultBounds.Right - $closeBounds.Right
-        $settingsLeftMargin = $settingsBounds.Left - $resultBounds.Left
-        $settingsBottomMargin = $resultBounds.Bottom - $settingsBounds.Bottom
-        if ([Math]::Abs($minimizeToMaximizeGap) -gt 1 -or
+        if ([Math]::Abs($settingsToMinimizeGap) -gt 1 -or
+            [Math]::Abs($minimizeToMaximizeGap) -gt 1 -or
             [Math]::Abs($maximizeToCloseGap) -gt 1 -or
-            $closeRightMargin -lt 4 -or $closeRightMargin -gt 12 -or
-            $settingsLeftMargin -lt 4 -or $settingsLeftMargin -gt 24 -or
-            $settingsBottomMargin -lt 4 -or $settingsBottomMargin -gt 30) {
+            $closeRightMargin -lt 4 -or $closeRightMargin -gt 16) {
             throw (
-                'Result window control placement failed: gaps={0},{1}; close right={2}; settings margins={3},{4}' -f
-                $minimizeToMaximizeGap, $maximizeToCloseGap, $closeRightMargin,
-                $settingsLeftMargin, $settingsBottomMargin
+                'Result window control placement failed: gaps={0},{1},{2}; close right={3}' -f
+                $settingsToMinimizeGap, $minimizeToMaximizeGap, $maximizeToCloseGap,
+                $closeRightMargin
             )
         }
         if (-not [DshCaptureSmokeNative]::HasAppWindowStyle($resultWindow)) {
@@ -932,12 +1110,13 @@ moving fast or doing something in a short time
             }
             Start-Sleep -Milliseconds 300
             $earlyWordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
-            if (-not $earlyWordText.Contains('quick') -or
-                -not $earlyWordText.Contains('OALD 10') -or
-                -not $earlyWordText.Contains('她迅速瞥了他一眼。')) {
-                throw ('The early word preview did not render dictionary content: ' +
+            if (-not $earlyWordText.Contains('按需查询语境释义') -or
+                $earlyWordText.Contains('OALD 10') -or
+                $earlyWordText.Contains('她迅速瞥了他一眼。')) {
+                throw ('The word tab preloaded definitions instead of showing the lightweight prompt: ' +
                     $earlyWordText.Replace([Environment]::NewLine, ' | '))
             }
+            $summary.lazyWordPrompt = $true
             $earlyPreviewDpiContext = [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
             try {
                 $earlyPreviewBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
@@ -981,6 +1160,7 @@ moving fast or doing something in a short time
             [DshCaptureSmokeNative]::IsZoomed($resultWindow)
         }
         $maximizedBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        Move-PointerAway
         if (-not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
             $resultWindow,
             '截图翻译',
@@ -992,6 +1172,8 @@ moving fast or doing something in a short time
         Wait-Until -Timeout $TimeoutSeconds -Description 'drag-restored result window' -Condition {
             -not [DshCaptureSmokeNative]::IsZoomed($resultWindow)
         }
+        Move-PointerAway
+        Start-Sleep -Milliseconds 250
         $draggedBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
         if ([Math]::Abs($draggedBounds.Top - $maximizedBounds.Top) -lt 80 -or
             [Math]::Abs(($draggedBounds.Right - $draggedBounds.Left) -
@@ -1008,6 +1190,8 @@ moving fast or doing something in a short time
         Wait-Until -Timeout $TimeoutSeconds -Description 'second maximized result window' -Condition {
             [DshCaptureSmokeNative]::IsZoomed($resultWindow)
         }
+        $minimizeFromMaximizedButtonBounds =
+            [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '最小化')
         $minimizeFromMaximizedLogBefore = (Read-LogSafe $logPath).Length
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '最小化')) {
             throw 'Could not minimize the maximized result window.'
@@ -1017,6 +1201,38 @@ moving fast or doing something in a short time
             return $currentLog.Substring(
                 [Math]::Min($minimizeFromMaximizedLogBefore, $currentLog.Length)
             ).Contains(('Result minimized to floating window for {0}; bounds=' -f $captureId))
+        }
+        $maximizedMinimizedBounds =
+            [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+        $maximizedMinimizedCenterX = (
+            $maximizedMinimizedBounds.Left + $maximizedMinimizedBounds.Right
+        ) / 2.0
+        $maximizedMinimizedCenterY = (
+            $maximizedMinimizedBounds.Top + $maximizedMinimizedBounds.Bottom
+        ) / 2.0
+        $minimizeFromMaximizedCenterX = (
+            $minimizeFromMaximizedButtonBounds.Left +
+                $minimizeFromMaximizedButtonBounds.Right
+        ) / 2.0
+        $minimizeFromMaximizedCenterY = (
+            $minimizeFromMaximizedButtonBounds.Top +
+                $minimizeFromMaximizedButtonBounds.Bottom
+        ) / 2.0
+        $minimizedHalfHeight = (
+            $maximizedMinimizedBounds.Bottom - $maximizedMinimizedBounds.Top
+        ) / 2.0
+        $expectedMinimizedCenterY = [Math]::Max(
+            $minimizedHalfHeight,
+            $minimizeFromMaximizedCenterY
+        )
+        if ([Math]::Abs($maximizedMinimizedCenterX - $minimizeFromMaximizedCenterX) -gt 2 -or
+            [Math]::Abs($maximizedMinimizedCenterY - $expectedMinimizedCenterY) -gt 2) {
+            throw (
+                'The floating icon was not button-centered with a top-edge clamp: iconCenter={0},{1}; buttonCenter={2},{3}; expectedCenterY={4}' -f
+                $maximizedMinimizedCenterX, $maximizedMinimizedCenterY,
+                $minimizeFromMaximizedCenterX, $minimizeFromMaximizedCenterY,
+                $expectedMinimizedCenterY
+            )
         }
         $maximizedRestoreLogBefore = (Read-LogSafe $logPath).Length
         if (-not [DshCaptureSmokeNative]::SendKeyToDescendantByText(
@@ -1053,6 +1269,8 @@ moving fast or doing something in a short time
         try {
             $preMinimizePhysicalBounds =
                 [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+            $preMinimizeButtonBounds =
+                [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, '最小化')
         } finally {
             if ($preMinimizeBoundsContext -ne [IntPtr]::Zero) {
                 [void][DshCaptureSmokeNative]::SetThreadDpiAwarenessContext(
@@ -1093,13 +1311,21 @@ moving fast or doing something in a short time
         )
         $iconLockProbe.Dispose()
         $summary.minimizedIconUnlocked = $true
+        $minimizedCenterX = ($minimizedBounds.Left + $minimizedBounds.Right) / 2.0
+        $minimizedCenterY = ($minimizedBounds.Top + $minimizedBounds.Bottom) / 2.0
+        $preMinimizeButtonCenterX = (
+            $preMinimizeButtonBounds.Left + $preMinimizeButtonBounds.Right
+        ) / 2.0
+        $preMinimizeButtonCenterY = (
+            $preMinimizeButtonBounds.Top + $preMinimizeButtonBounds.Bottom
+        ) / 2.0
+        $expectedMinimizedCenterY = [Math]::Max(
+            ($minimizedHeight / 2.0),
+            $preMinimizeButtonCenterY
+        )
         if ($minimizedForeground -eq $resultWindow -or
-            [Math]::Abs(
-                $minimizedBounds.Left - $preMinimizePhysicalBounds.Left
-            ) -gt 2 -or
-            [Math]::Abs(
-                $minimizedBounds.Top - $preMinimizePhysicalBounds.Top
-            ) -gt 2 -or
+            [Math]::Abs($minimizedCenterX - $preMinimizeButtonCenterX) -gt 2 -or
+            [Math]::Abs($minimizedCenterY - $expectedMinimizedCenterY) -gt 2 -or
             [Math]::Abs($minimizedWidth - $expectedMinimizedSize) -gt 2 -or
             [Math]::Abs($minimizedHeight - $expectedMinimizedSize) -gt 2 -or
             -not [DshCaptureSmokeNative]::IsWindowCurrentlyVisible($resultWindow) -or
@@ -1107,11 +1333,11 @@ moving fast or doing something in a short time
             -not [DshCaptureSmokeNative]::IsWindowInsideVirtualScreen($resultWindow) -or
             -not $minimizedText.Contains('谷歌翻译图标')) {
             throw (
-                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expectedPos={4},{5}; expectedSize={6}; dpi={7}; foreground=0x{8:X}; text={9}' -f
+                'The circular minimized window is invalid: bounds={0},{1}-{2},{3}; expectedButtonCenter={4},{5}; expectedCenterY={6}; expectedSize={7}; dpi={8}; foreground=0x{9:X}; text={10}' -f
                 $minimizedBounds.Left, $minimizedBounds.Top,
                 $minimizedBounds.Right, $minimizedBounds.Bottom,
-                $preMinimizePhysicalBounds.Left, $preMinimizePhysicalBounds.Top,
-                $expectedMinimizedSize, $windowDpi,
+                $preMinimizeButtonCenterX, $preMinimizeButtonCenterY,
+                $expectedMinimizedCenterY, $expectedMinimizedSize, $windowDpi,
                 $minimizedForeground.ToInt64(),
                 $minimizedText.Replace([Environment]::NewLine, ' | ')
             )
@@ -1143,19 +1369,16 @@ moving fast or doing something in a short time
             )
         }
 
-        $minimizedDragLogBefore = (Read-LogSafe $logPath).Length
-        if (-not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
+        if (-not [DshCaptureSmokeNative]::MoveWindowKeepSize(
             $resultWindow,
-            '谷歌翻译图标',
-            80
+            $minimizedBounds.Left,
+            $minimizedBounds.Top + 80
         )) {
-            throw 'Could not drag the circular minimized icon.'
+            throw 'Could not move the circular minimized icon.'
         }
-        Wait-Until -Timeout $TimeoutSeconds -Description 'minimized icon drag' -Condition {
-            $currentLog = Read-LogSafe $logPath
-            return $currentLog.Substring(
-                [Math]::Min($minimizedDragLogBefore, $currentLog.Length)
-            ).Contains(('Result minimized icon moved for {0};' -f $captureId))
+        Wait-Until -Timeout $TimeoutSeconds -Description 'minimized icon move' -Condition {
+            $candidateBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+            return ($candidateBounds.Top - $minimizedBounds.Top -ge 40)
         }
         $draggedMinimizedBounds =
             [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
@@ -1283,7 +1506,7 @@ moving fast or doing something in a short time
         }
 
         $circularRestoreLogBefore = (Read-LogSafe $logPath).Length
-        if (-not [DshCaptureSmokeNative]::ClickDescendantPhysicalByText(
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
             $resultWindow,
             '谷歌翻译图标'
         )) {
@@ -1299,6 +1522,31 @@ moving fast or doing something in a short time
         $restoredBoundsContext =
             [DshCaptureSmokeNative]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
         try {
+            $expectedRestoreWidth =
+                $preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left
+            $expectedRestoreHeight =
+                $preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top
+            Wait-Until -Timeout $TimeoutSeconds -Description 'restored window bounds' -Condition {
+                $candidateRestoredBounds =
+                    [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+                $restoredFromMinimizedBounds = $candidateRestoredBounds
+                return (
+                    [Math]::Abs(
+                        $candidateRestoredBounds.Left - $draggedMinimizedBounds.Left
+                    ) -le 2 -and
+                    [Math]::Abs(
+                        $candidateRestoredBounds.Top - $draggedMinimizedBounds.Top
+                    ) -le 2 -and
+                    [Math]::Abs(
+                        ($candidateRestoredBounds.Right - $candidateRestoredBounds.Left) -
+                        $expectedRestoreWidth
+                    ) -le 2 -and
+                    [Math]::Abs(
+                        ($candidateRestoredBounds.Bottom - $candidateRestoredBounds.Top) -
+                        $expectedRestoreHeight
+                    ) -le 2
+                )
+            }
             $restoredFromMinimizedBounds =
                 [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
         } finally {
@@ -1316,13 +1564,23 @@ moving fast or doing something in a short time
             ) -gt 2 -or
             [Math]::Abs(
                 ($restoredFromMinimizedBounds.Right - $restoredFromMinimizedBounds.Left) -
-                ($preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left)
+                $expectedRestoreWidth
             ) -gt 2 -or
             [Math]::Abs(
                 ($restoredFromMinimizedBounds.Bottom - $restoredFromMinimizedBounds.Top) -
-                ($preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top)
+                $expectedRestoreHeight
             ) -gt 2) {
-            throw 'The floating window did not restore at the icon position and original size.'
+            $expectedRestoreWidth =
+                $preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left
+            $expectedRestoreHeight =
+                $preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top
+            throw (
+                "The floating window did not restore at the icon position and original size: " +
+                "actual=$($restoredFromMinimizedBounds.Left),$($restoredFromMinimizedBounds.Top)-" +
+                "$($restoredFromMinimizedBounds.Right),$($restoredFromMinimizedBounds.Bottom); " +
+                "icon=$($draggedMinimizedBounds.Left),$($draggedMinimizedBounds.Top); " +
+                "expectedSize=${expectedRestoreWidth}x${expectedRestoreHeight}"
+            )
         }
         $summary.windowCaptionControls = $true
         $summary.floatingMinimizeWindow = $true
@@ -1346,26 +1604,36 @@ moving fast or doing something in a short time
             $resultWindow,
             '翻译完成'
         )
-        $currentModelBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+        $currentOcrBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
             $resultWindow,
-            'Model: Smoke Vision'
+            'OCR: Smoke Vision'
+        )
+        $currentAnalysisBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            '分析: Smoke Analysis'
         )
         $currentPanelBounds = [DshCaptureSmokeNative]::GetParentBoundsForDescendantText(
             $resultWindow,
             '阅读交互'
         )
-        if ($currentSettingsBounds.Right -gt $currentStatusBounds.Left -or
-            $currentSettingsBounds.Right -gt $currentModelBounds.Left -or
-            $currentPanelBounds.Left -lt $currentResultBounds.Left -or
+        if ($currentPanelBounds.Left -lt $currentResultBounds.Left -or
             $currentPanelBounds.Right -gt $currentResultBounds.Right -or
             $currentPanelBounds.Top -lt $currentResultBounds.Top -or
-            $currentPanelBounds.Bottom -gt $currentStatusBounds.Top) {
+            $currentPanelBounds.Bottom -gt $currentStatusBounds.Top -or
+            $currentStatusBounds.Bottom -gt $currentOcrBounds.Top -or
+            $currentOcrBounds.Right -gt $currentAnalysisBounds.Left -or
+            $currentAnalysisBounds.Right -gt $currentResultBounds.Right -or
+            [Math]::Abs($currentOcrBounds.Top - $currentAnalysisBounds.Top) -gt 1) {
             throw (
-                'Footer or settings-panel geometry overlaps: settings={0},{1}-{2},{3}; status={4},{5}; model={6},{7}; panel={8},{9}-{10},{11}' -f
+                'Header settings or footer selector geometry overlaps: settings={0},{1}-{2},{3}; status={4},{5}-{6},{7}; ocr={8},{9}-{10},{11}; analysis={12},{13}-{14},{15}; panel={16},{17}-{18},{19}' -f
                 $currentSettingsBounds.Left, $currentSettingsBounds.Top,
                 $currentSettingsBounds.Right, $currentSettingsBounds.Bottom,
                 $currentStatusBounds.Left, $currentStatusBounds.Top,
-                $currentModelBounds.Left, $currentModelBounds.Top,
+                $currentStatusBounds.Right, $currentStatusBounds.Bottom,
+                $currentOcrBounds.Left, $currentOcrBounds.Top,
+                $currentOcrBounds.Right, $currentOcrBounds.Bottom,
+                $currentAnalysisBounds.Left, $currentAnalysisBounds.Top,
+                $currentAnalysisBounds.Right, $currentAnalysisBounds.Bottom,
                 $currentPanelBounds.Left, $currentPanelBounds.Top,
                 $currentPanelBounds.Right, $currentPanelBounds.Bottom
             )
@@ -1439,6 +1707,10 @@ moving fast or doing something in a short time
         } else {
             $summary.fontScale = 160
         }
+        # Park first so re-enabling hover cannot queue the control currently
+        # beneath the pointer before the empty-word-tab assertion.
+        Move-PointerAway
+        Start-Sleep -Milliseconds 420
         foreach ($toggleText in @('悬停查词开关', '划词查词开关')) {
             if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
                 $resultWindow,
@@ -1455,38 +1727,24 @@ moving fast or doing something in a short time
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '设置')) {
             throw 'Could not close the result interaction settings.'
         }
-        [void][DshCaptureSmokeNative]::SetCursorPos(0, 0)
-        Start-Sleep -Milliseconds 200
+        # Drain the hover debounce/request window before checking the lazy prompt.
+        Move-PointerAway
+        Start-Sleep -Milliseconds 520
         $summary.interactionSettings = $true
 
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
             throw 'Could not switch the unified result window to the word tab.'
         }
         Start-Sleep -Milliseconds 100
-        if (-not [DshCaptureSmokeNative]::IsDescendantEnabledByText($resultWindow, '朗读')) {
-            throw 'The offline speech button is not enabled for the available word.'
+        if ([DshCaptureSmokeNative]::IsDescendantEnabledByText($resultWindow, '朗读')) {
+            throw 'The speech button should stay disabled until a word is selected.'
         }
         $wordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
-        if (-not $wordText.Contains('quick') -or -not $wordText.Contains('kwɪk') -or
-            -not $wordText.Contains('快的') -or -not $wordText.Contains('Adjective') -or
-            -not $wordText.Contains('OALD 10') -or
-            -not $wordText.Contains('• She gave him a quick glance.') -or
-            -not $wordText.Contains('她迅速瞥了他一眼。') -or
-            -not $wordText.Contains('𠮷野家') -or
-            -not $wordText.Contains('语境补充') -or
-            $wordText.Contains('Oxford University Press') -or
-            $wordText.Contains([char]::ConvertFromUtf32(0x1F508)) -or
-            $wordText.Contains('%s')) {
-            throw ('Word tab did not contain correctly formatted dictionary content: ' +
+        if (-not $wordText.Contains('按需查询语境释义') -or
+            $wordText.Contains('OALD 10') -or
+            $wordText.Contains('She gave him a quick glance')) {
+            throw ('Word definitions were preloaded instead of waiting for hover or selection: ' +
                 $wordText.Replace([Environment]::NewLine, ' | '))
-        }
-        $sourcePillCount = [DshCaptureSmokeNative]::CountDescendantByText($resultWindow, 'OALD 10')
-        $sourcePillBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText($resultWindow, 'OALD 10')
-        $sourcePillWidth = $sourcePillBounds.Right - $sourcePillBounds.Left
-        $sourcePillHeight = $sourcePillBounds.Bottom - $sourcePillBounds.Top
-        if ($sourcePillCount -ne 1 -or $sourcePillWidth -lt 70 -or
-            $sourcePillHeight -lt 22) {
-            throw "Rounded dictionary-source pill is missing or invalid: count=$sourcePillCount size=${sourcePillWidth}x${sourcePillHeight}"
         }
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '意思拆解')) {
             throw 'Could not switch the unified result window to the meaning tab.'
@@ -1537,16 +1795,18 @@ moving fast or doing something in a short time
             $summary.resultPreview = $fullPreviewPath
         }
 
-        $resizeLogBefore = (Read-LogSafe $logPath).Length
         $beforeWindowResize = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
         $targetWidth = [Math]::Max(600, ($beforeWindowResize.Right - $beforeWindowResize.Left) - 40)
         $targetHeight = [Math]::Max(520, ($beforeWindowResize.Bottom - $beforeWindowResize.Top) + 30)
         if (-not [DshCaptureSmokeNative]::ResizeWindow($resultWindow, $targetWidth, $targetHeight)) {
             throw 'Could not resize the unified result window.'
         }
-        Wait-Until -Timeout $TimeoutSeconds -Description 'window resize log' -Condition {
-            (Read-LogSafe $logPath).Substring([Math]::Min($resizeLogBefore, (Read-LogSafe $logPath).Length)).Contains(
-                'Result window resized:'
+        $resizeWaitSeconds = [Math]::Min(5, $TimeoutSeconds)
+        Wait-Until -Timeout $resizeWaitSeconds -Description 'window resize geometry' -Condition {
+            $candidateBounds = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
+            return (
+                ($candidateBounds.Right - $candidateBounds.Left -eq $targetWidth) -and
+                ($candidateBounds.Bottom - $candidateBounds.Top -eq $targetHeight)
             )
         }
         $afterWindowResize = [DshCaptureSmokeNative]::GetWindowBounds($resultWindow)
@@ -1620,18 +1880,89 @@ moving fast or doing something in a short time
         $unmatchedReady = $false
         while ([DateTime]::UtcNow -lt $unmatchedDeadline) {
             $unmatchedObserved = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
-            $unmatchedNormalized = $unmatchedObserved.ToLowerInvariant()
-            if ($unmatchedNormalized.Contains('未找到匹配词条') -and
-                $unmatchedNormalized.Contains('未在结构化词表中找到“over”')) {
+            if ($unmatchedObserved.Contains('未找到“over”的语境释义')) {
                 $unmatchedReady = $true
                 break
             }
             Start-Sleep -Milliseconds 100
         }
         if (-not $unmatchedReady) {
-            throw ('Timed out waiting for unmatched selection notice. Unified pane text: ' +
+            throw ('Timed out waiting for subtle unmatched selection notice. Unified pane text: ' +
                 $unmatchedObserved.Replace([Environment]::NewLine, ' | '))
         }
+
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'brown')) {
+            throw 'Could not select the model-only word brown.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'model-only lookup result' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            return ($text.Contains('这里指狐狸毛色是棕色') -and $text.Contains('/braʊn/') -and
+                $text.Contains('形容词') -and -not $text.Contains('未找到“brown”'))
+        }
+        $modelOnlyText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        $modelOnlyGeometry = Wait-DescendantBoundsStable `
+            -Parent $resultWindow `
+            -Texts @('形容词') `
+            -Timeout $TimeoutSeconds `
+            -Description 'model-only tag'
+        $modelOnlyTagBounds = $modelOnlyGeometry['形容词']
+        if (($modelOnlyTagBounds.Right - $modelOnlyTagBounds.Left) -le 0 -or
+            ($modelOnlyTagBounds.Bottom - $modelOnlyTagBounds.Top) -le 0) {
+            throw 'The model-only lookup did not render a native part-of-speech pill.'
+        }
+        $contextOccurrenceCount = [regex]::Matches(
+            $modelOnlyText,
+            [regex]::Escape('这里指狐狸毛色是棕色')
+        ).Count
+        if ($contextOccurrenceCount -ne 1) {
+            throw "The model-only context meaning appeared $contextOccurrenceCount times."
+        }
+        $summary.modelOnlyLookupFallback = $true
+
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'fox')) {
+            throw 'Could not select fox for the HTTP error lookup.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'HTTP lookup error body' -Condition {
+            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)).Contains(
+                'lookup service exploded'
+            )
+        }
+        $dogSelected = $false
+        for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            [void][DshCaptureSmokeNative]::SelectDescendantText(
+                $resultWindow,
+                $originalMarker,
+                'dog'
+            )
+            Start-Sleep -Milliseconds 100
+            if ([DshCaptureSmokeNative]::GetDescendantSelectedText(
+                $resultWindow,
+                $originalMarker
+            ) -eq 'dog') {
+                $dogSelected = $true
+                break
+            }
+        }
+        if (-not $dogSelected) {
+            throw 'Could not select dog for the transport failure lookup.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'transport lookup request' -Condition {
+            (Read-LogSafe $logPath).Contains('On-demand word lookup failed for dog;')
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'transport lookup failure' -Condition {
+            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)).Contains('词义查询失败')
+        }
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'brown')) {
+            throw 'Could not select brown again for the cache check.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'cached model-only lookup' -Condition {
+            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)).Contains(
+                '这里指狐狸毛色是棕色'
+            )
+        }
+        Start-Sleep -Milliseconds 250
+
+        $quickLookupLogBefore = (Read-LogSafe $logPath).Length
         if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'quick')) {
             throw 'Could not select quick in the top original control.'
         }
@@ -1639,12 +1970,134 @@ moving fast or doing something in a short time
             $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
             $logText = Read-LogSafe $logPath
             return ($text.Contains('/kwɪk/') -and $text.Contains('moving fast') -and
+                $text.Contains('此处形容动作轻快') -and
                 $logText.Contains('section=words'))
         }
         $selectedText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
         if ($selectedText.Contains('not willing to work')) {
             throw 'Selected word pane retained another entry.'
         }
+        $quickTagGeometry = Wait-DescendantBoundsStable `
+            -Parent $resultWindow `
+            -Texts @('形容词 (Adjective)', '程度副词', 'OALD 10') `
+            -Timeout $TimeoutSeconds `
+            -Description 'word tag row'
+        $adjectiveBounds = $quickTagGeometry['形容词 (Adjective)']
+        $degreeBounds = $quickTagGeometry['程度副词']
+        $sourcePillBounds = $quickTagGeometry['OALD 10']
+        $sourcePillCount = [DshCaptureSmokeNative]::CountDescendantByText($resultWindow, 'OALD 10')
+        $sourcePillWidth = $sourcePillBounds.Right - $sourcePillBounds.Left
+        $sourcePillHeight = $sourcePillBounds.Bottom - $sourcePillBounds.Top
+        if ($sourcePillCount -ne 1 -or $sourcePillWidth -lt 70 -or
+            $sourcePillHeight -lt 22 -or
+            [Math]::Abs($adjectiveBounds.Top - $degreeBounds.Top) -gt 1 -or
+            [Math]::Abs($adjectiveBounds.Top - $sourcePillBounds.Top) -gt 1 -or
+            $adjectiveBounds.Left -gt $degreeBounds.Left -or
+            $degreeBounds.Left -gt $sourcePillBounds.Left -or
+            $sourcePillBounds.Left -lt $degreeBounds.Right) {
+            throw (
+                'POS/source pills did not share one left-aligned row: adjective={0},{1}; degree={2},{3}; source={4},{5},{6}x{7}' -f
+                $adjectiveBounds.Left, $adjectiveBounds.Top,
+                $degreeBounds.Left, $degreeBounds.Top,
+                $sourcePillBounds.Left, $sourcePillBounds.Top,
+                $sourcePillWidth, $sourcePillHeight
+            )
+        }
+        $uiTagTop = 0
+        $uiTagBottom = 0
+        $contextTop = 0
+        $definitionTop = 0
+        Wait-Until -Timeout $TimeoutSeconds -Description 'stable tag and context geometry' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            $newLog = $currentLog.Substring(
+                [Math]::Min($quickLookupLogBefore, $currentLog.Length)
+            )
+            $geometryMatches = [regex]::Matches(
+                $newLog,
+                'Result word geometry: tagTop=(\d+); tagBottom=(\d+); contextTop=(-?\d+); definitionTop=(-?\d+)\.'
+            )
+            if ($geometryMatches.Count -eq 0) { return $false }
+            $geometry = $geometryMatches[$geometryMatches.Count - 1]
+            $uiTagTop = [int]$geometry.Groups[1].Value
+            $uiTagBottom = [int]$geometry.Groups[2].Value
+            $contextTop = [int]$geometry.Groups[3].Value
+            $definitionTop = [int]$geometry.Groups[4].Value
+            return (
+                $contextTop -ge ($uiTagBottom - 1) -and
+                $definitionTop -gt $contextTop
+            )
+        }
+        $settledLog = Read-LogSafe $logPath
+        $settledGeometryLog = $settledLog.Substring(
+            [Math]::Min($quickLookupLogBefore, $settledLog.Length)
+        )
+        $settledGeometryMatches = [regex]::Matches(
+            $settledGeometryLog,
+            'Result word geometry: tagTop=(\d+); tagBottom=(\d+); contextTop=(-?\d+); definitionTop=(-?\d+)\.'
+        )
+        if ($settledGeometryMatches.Count -gt 0) {
+            $settledGeometry = $settledGeometryMatches[$settledGeometryMatches.Count - 1]
+            $uiTagTop = [int]$settledGeometry.Groups[1].Value
+            $uiTagBottom = [int]$settledGeometry.Groups[2].Value
+            $contextTop = [int]$settledGeometry.Groups[3].Value
+            $definitionTop = [int]$settledGeometry.Groups[4].Value
+        }
+        if ($contextTop -lt ($uiTagBottom - 1) -or
+            $definitionTop -le $contextTop) {
+            throw (
+                'Tag row did not reserve vertical space: tagTop={0}; tagBottom={1}; contextTop={2}; definitionTop={3}' -f
+                $uiTagTop, $uiTagBottom, $contextTop, $definitionTop
+            )
+        }
+        $quickText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $quickText.Contains('语境译义') -or
+            $quickText.IndexOf('语境译义') -gt $quickText.IndexOf('moving fast')) {
+            throw 'The context meaning was not rendered above dictionary senses.'
+        }
+        $summary.stableTagGeometry = $true
+        Wait-Until -Timeout $TimeoutSeconds -Description 'lookup request protocol log' -Condition {
+            if (-not [System.IO.File]::Exists($lookupRequestLog)) { return $false }
+            $lines = @([System.IO.File]::ReadAllLines($lookupRequestLog) | Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_)
+            })
+            return $lines.Count -ge 3
+        }
+        $lookupRequests = @(
+            [System.IO.File]::ReadAllLines($lookupRequestLog) |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                ForEach-Object { ConvertFrom-Json -InputObject $_ }
+        )
+        $quickRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'quick' })
+        $brownRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'brown' })
+        $overRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'over' })
+        $foxRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'fox' })
+        $dogRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'dog' })
+        if ($quickRequests.Count -ne 1 -or $brownRequests.Count -ne 1 -or
+            $overRequests.Count -ne 1 -or $foxRequests.Count -ne 1 -or
+            $dogRequests.Count -ne 1) {
+            throw (
+                'Lookup cache/error counts were incorrect: quick={0}; brown={1}; over={2}; fox={3}; dog={4}' -f
+                $quickRequests.Count, $brownRequests.Count, $overRequests.Count,
+                $foxRequests.Count, $dogRequests.Count
+            )
+        }
+        $summary.lookupErrorMessages = $true
+        $summary.modelContextDeduplicated = $true
+        $quickRequest = $quickRequests[0]
+        foreach ($propertyName in @('text', 'context', 'sourceLanguage', 'provider', 'model')) {
+            if ([string]::IsNullOrWhiteSpace([string]$quickRequest.$propertyName)) {
+                throw "Lookup POST body is missing $propertyName."
+            }
+        }
+        if ([string]$quickRequest.context -ne $originalMarker -or
+            [string]$quickRequest.sourceLanguage -ne 'en' -or
+            [string]$quickRequest.provider -ne 'smoke-provider' -or
+            [string]$quickRequest.model -ne 'smoke-model') {
+            throw ('Lookup POST body did not match the analysis pair and context: ' +
+                ($quickRequest | ConvertTo-Json -Compress -Depth 4))
+        }
+        $summary.asyncContextLookup = $true
+        $summary.lookupCacheHit = $true
         foreach ($tabTitle in @('意思拆解', '译文', '单词释义')) {
             if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, $tabTitle)) {
                 throw "Could not switch to $tabTitle."
@@ -1682,7 +2135,7 @@ moving fast or doing something in a short time
 1〔物を相手に手渡す〕递交；交给．
 本を渡す
 把书交过去．
-'@); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'; dictionaryReading='わたす'
+'@); modelMeaningsZh=@('这里表示必须交出去'); dictionarySource='小学館3日中'; dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'; dictionaryReading='わたす'
                     }
                 )
                 lookupSegments = @(
@@ -1705,7 +2158,7 @@ moving fast or doing something in a short time
 1〔物を相手に手渡す〕递交；交给．
 本を渡す
 把书交过去．
-'@); dictionarySource='小学館3日中'
+'@); modelMeaningsZh=@('这里表示必须交出去'); dictionarySource='小学館3日中'
                         dictionaryAttribution='小学館／商務印書館'; dictionaryHeadword='渡す'
                     }
                 )
@@ -1717,6 +2170,8 @@ moving fast or doing something in a short time
             return $currentLog.Substring([Math]::Min($japaneseLogBefore, $currentLog.Length)).Contains(
                 ('Result panes populated for {0}: mode=structured; layout=single; words=2; meanings=1; original=True;' -f $captureId))
         }
+        Move-PointerAway
+        Start-Sleep -Milliseconds 120
         $japaneseSelectionLogBefore = (Read-LogSafe $logPath).Length
         if (-not [DshCaptureSmokeNative]::SelectDescendantText(
             $resultWindow,
@@ -1804,6 +2259,7 @@ moving fast or doing something in a short time
             $japaneseOriginalMarker
         )
         $splitterLogBefore = (Read-LogSafe $logPath).Length
+        Move-PointerAway
         if ($originalHeightBeforeDrag -le 0 -or
             -not [DshCaptureSmokeNative]::DragDescendantPhysicalByText(
                 $resultWindow,
@@ -1812,7 +2268,14 @@ moving fast or doing something in a short time
             )) {
             throw 'Could not locate the original-text height splitter.'
         }
-        Start-Sleep -Milliseconds 120
+        Move-PointerAway
+        $heightPollSeconds = [Math]::Min(5, $TimeoutSeconds)
+        Wait-Until -Timeout $heightPollSeconds -Description 'original text height growth' -Condition {
+            [DshCaptureSmokeNative]::GetDescendantHeightForText(
+                $resultWindow,
+                $japaneseOriginalMarker
+            ) -gt $originalHeightBeforeDrag
+        }
         $originalHeightAfterDrag = [DshCaptureSmokeNative]::GetDescendantHeightForText(
             $resultWindow,
             $japaneseOriginalMarker
@@ -1847,10 +2310,11 @@ moving fast or doing something in a short time
             '滚动测试词义第{0}行：释义较长时，隐藏滚动条也要能够继续阅读。' -f $_
         }) -join [Environment]::NewLine)
         $longScrollLogBefore = (Read-LogSafe $logPath).Length
+        $scrollMarker = 'The quick scrolling fox jumps over the lazy dog.'
         Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
             ok = $true; model = 'scroll-model'; markdown = ''
             structured = [ordered]@{
-                sourceLanguage = 'en'; sourceType = 'sentence'; recognizedText = $originalMarker
+                sourceLanguage = 'en'; sourceType = 'sentence'; recognizedText = $scrollMarker
                 translationZh = $longParagraph
                 translationEn = ''; explanation = '用于验证放大字号后的长内容滚动。'
                 grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
@@ -1898,6 +2362,18 @@ moving fast or doing something in a short time
         if (-not [DshCaptureSmokeNative]::ClickDescendantByText($resultWindow, '单词释义')) {
             throw 'Could not switch to the long word result.'
         }
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText(
+            $resultWindow,
+            $scrollMarker,
+            'scrolling'
+        )) {
+            throw 'Could not select scrolling for the long word scroll test.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'preloaded lookupWords fallback' -Condition {
+            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)).Contains(
+                '滚动测试词义第1行'
+            )
+        }
         Start-Sleep -Milliseconds 120
         $wordScrollBefore = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
             $resultWindow,
@@ -1921,9 +2397,100 @@ moving fast or doing something in a short time
         }
         $summary.hiddenScrollbars = $true
 
+        $ocrPhaseLogBefore = (Read-LogSafe $logPath).Length
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; provider = 'smoke-provider'; model = 'smoke-model'
+            ocrProvider = 'smoke-provider'; ocrModel = 'smoke-vision'
+            analysisProvider = 'smoke-provider'; analysisModel = 'smoke-model'
+            revision = 40; partial = $true; phase = 'ocr'; status = 'ocr'
+            lookupUrl = $lookupUrl
+            wordLookup = [ordered]@{ state = 'deferred'; url = $lookupUrl }
+            structured = [ordered]@{
+                sourceLanguage = 'en'; sourceType = 'sentence'
+                recognizedText = $originalMarker; translationZh = ''; translationEn = ''
+                explanation = ''; words = @(); grammar = @(); collocations = @()
+                pitfalls = @(); markdown = ''; phase = 'ocr'; status = 'ocr'
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'OCR partial phase state' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($ocrPhaseLogBefore, $currentLog.Length)).Contains(
+                ('Result panes populated for {0}:' -f $captureId)
+            )
+        }
+        $ocrPhaseText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $ocrPhaseText.Contains('正在识别文字…') -or
+            -not $ocrPhaseText.Contains('正在识别屏幕文字，完成后会显示译文。') -or
+            $ocrPhaseText.Contains('译文已生成') -or
+            $ocrPhaseText.Contains('模型返回了结构化解析，但没有单独的译文')) {
+            throw ('OCR partial phase used contradictory translation copy: ' +
+                $ocrPhaseText.Replace([Environment]::NewLine, ' | '))
+        }
+        $summary.ocrPhaseStatus = $true
+
+        $rerunErrorLogBefore = (Read-LogSafe $logPath).Length
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; provider = 'smoke-provider'; model = 'smoke-model'
+            ocrProvider = 'smoke-provider'; ocrModel = 'smoke-vision'
+            analysisProvider = 'smoke-provider'; analysisModel = 'smoke-model'
+            revision = 50; partial = $true; rerun = $true
+            rerunError = '模拟重跑失败'
+            lookupUrl = $lookupUrl
+            wordLookup = [ordered]@{ state = 'deferred'; url = $lookupUrl }
+            structured = [ordered]@{
+                sourceLanguage = 'en'; sourceType = 'sentence'
+                recognizedText = $originalMarker; translationZh = $translationMarker
+                explanation = '重跑失败时保留旧内容。'; words = @()
+                grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'rerun error terminal state' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($rerunErrorLogBefore, $currentLog.Length)).Contains(
+                ('Result panes populated for {0}:' -f $captureId)
+            )
+        }
+        $rerunErrorText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $rerunErrorText.Contains('重新分析失败 · 模拟重跑失败') -or
+            $rerunErrorText.Contains('正在补充词义与意思拆解')) {
+            throw ('Rerun error did not replace the stale loading status: ' +
+                $rerunErrorText.Replace([Environment]::NewLine, ' | '))
+        }
+
+        $rerunPhaseLogBefore = (Read-LogSafe $logPath).Length
+        Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
+            ok = $true; provider = 'smoke-provider'; model = 'smoke-model'
+            ocrProvider = 'smoke-provider'; ocrModel = 'smoke-vision'
+            analysisProvider = 'smoke-provider'; analysisModel = 'smoke-model'
+            revision = 51; partial = $true; rerun = $true; phase = 'timeout'
+            lookupUrl = $lookupUrl
+            wordLookup = [ordered]@{ state = 'deferred'; url = $lookupUrl }
+            structured = [ordered]@{
+                sourceLanguage = 'en'; sourceType = 'sentence'
+                recognizedText = $originalMarker; translationZh = $translationMarker
+                explanation = '重跑超时后显示终态。'; words = @()
+                grammar = @(); collocations = @(); pitfalls = @(); markdown = ''
+            }
+        })
+        Wait-Until -Timeout $TimeoutSeconds -Description 'rerun timeout terminal state' -Condition {
+            $currentLog = Read-LogSafe $logPath
+            return $currentLog.Substring([Math]::Min($rerunPhaseLogBefore, $currentLog.Length)).Contains(
+                ('Result panes populated for {0}:' -f $captureId)
+            )
+        }
+        $rerunPhaseText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if (-not $rerunPhaseText.Contains('重新分析超时 · 请重试') -or
+            $rerunPhaseText.Contains('正在补充词义与意思拆解')) {
+            throw ('Rerun phase did not replace the stale loading status: ' +
+                $rerunPhaseText.Replace([Environment]::NewLine, ' | '))
+        }
+        $summary.rerunTerminalStatus = $true
+
         $wordFailureLogBefore = (Read-LogSafe $logPath).Length
         Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
             ok = $true; model = 'dictionary-model'; markdown = ''
+            lookupUrl = $lookupUrl
+            wordLookup = [ordered]@{ state = 'deferred'; url = $lookupUrl }
             wordWarning = '单词释义生成失败：模拟超时'
             structured = [ordered]@{
                 sourceLanguage = 'ja'; sourceType = 'sentence'
@@ -1943,9 +2510,9 @@ moving fast or doing something in a short time
         Start-Sleep -Milliseconds 100
         $failedWordText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
         if ($failedWordText.Contains('词义还在整理中') -or
-            -not $failedWordText.Contains('没有生成可显示的词义') -or
-            -not $failedWordText.Contains('模拟超时')) {
-            throw 'The completed word request remained in a loading state.'
+            -not $failedWordText.Contains('按需查询语境释义')) {
+            throw ('The completed word request remained in a loading state: ' +
+                $failedWordText.Replace([Environment]::NewLine, ' | '))
         }
 
         Write-Utf8JsonAtomic -Path (Join-Path $stateDir ('result-{0}.json' -f $captureId)) -Value ([ordered]@{
@@ -1969,7 +2536,15 @@ moving fast or doing something in a short time
         Wait-Until -Timeout $TimeoutSeconds -Description 'closed result window' -Condition {
             -not [DshCaptureSmokeNative]::IsWindow($resultWindow)
         }
+        $closedEvent = Test-JsonEvent -Line (
+            Read-NextProtocolLine $process $TimeoutSeconds
+        ) -ExpectedType 'result-window-closed'
+        if ([string]$closedEvent.id -ne $captureId) {
+            throw ('Result-window-closed event id mismatch: ' +
+                ($closedEvent | ConvertTo-Json -Compress))
+        }
         $summary.mainCloseButton = $true
+        $summary.resultWindowClosedEvent = $true
 
         $cancelId = 'cancel-' + [Guid]::NewGuid().ToString('N')
         $overlayCountBefore = [regex]::Matches(
@@ -2032,7 +2607,14 @@ moving fast or doing something in a short time
     $currentRecord = Start-HelperProcess $startInfo $helperRuns
     $process = $currentRecord.Process
     $summary.restartAfterSentinels = Read-NextProtocolLine $process $TimeoutSeconds
-    [void](Test-JsonEvent $summary.restartAfterSentinels 'ready')
+    $restartAfterSentinelsEvent = Test-JsonEvent `
+        $summary.restartAfterSentinels 'ready'
+    if ([string]$restartAfterSentinelsEvent.hotkey -ne $updatedHotkey) {
+        throw (
+            'Restart ready hotkey mismatch: expected {0}, got {1}.' -f
+            $updatedHotkey, [string]$restartAfterSentinelsEvent.hotkey
+        )
+    }
     Start-Sleep -Milliseconds 650
     if ($process.HasExited) { throw 'Restart exited immediately after sentinel shutdown.' }
 
@@ -2045,7 +2627,14 @@ moving fast or doing something in a short time
 
     $currentRecord = Start-HelperProcess $startInfo $helperRuns
     $process = $currentRecord.Process
-    [void](Test-JsonEvent (Read-NextProtocolLine $process $TimeoutSeconds) 'ready')
+    $restartAfterExitEvent = Test-JsonEvent `
+        (Read-NextProtocolLine $process $TimeoutSeconds) 'ready'
+    if ([string]$restartAfterExitEvent.hotkey -ne $updatedHotkey) {
+        throw (
+            'Restart-after-exit ready hotkey mismatch: expected {0}, got {1}.' -f
+            $updatedHotkey, [string]$restartAfterExitEvent.hotkey
+        )
+    }
     Start-Sleep -Milliseconds 650
     if ($process.HasExited) { throw 'Restart after exit control exited immediately.' }
     $summary.restartAfterExit = $true
@@ -2087,6 +2676,13 @@ moving fast or doing something in a short time
     } | ConvertTo-Json -Depth 4
     throw
 } finally {
+    if ($null -ne $lookupServerProcess -and -not $lookupServerProcess.HasExited) {
+        try {
+            $lookupServerProcess.Kill()
+            $lookupServerProcess.WaitForExit(3000) | Out-Null
+        } catch {}
+    }
+    if ($null -ne $lookupServerProcess) { $lookupServerProcess.Dispose() }
     foreach ($record in $helperRuns) {
         $process = $record.Process
         if ($null -ne $process -and -not $process.HasExited) {

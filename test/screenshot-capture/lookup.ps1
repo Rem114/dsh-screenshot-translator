@@ -32,6 +32,11 @@ $requiredFunctions = @(
     'Limit-DisplayText',
     'ConvertTo-SafeSingleLineText',
     'ConvertTo-ResultModelOptions',
+    'Test-WindowsDarkApps',
+    'Get-CardPalette',
+    'Get-ResultModelButtonText',
+    'Cancel-ResultWordLookups',
+    'Complete-ResultWordLookupRequests',
     'Update-ResultModelSelector'
 )
 $functionAsts = @(
@@ -55,6 +60,35 @@ function Assert-Equal {
     if (-not [object]::Equals($Actual, $Expected)) {
         throw "$Label expected '$Expected', got '$Actual'."
     }
+}
+
+$startLookupDefinition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Start-ResultWordLookup'
+}, $true)
+if ($null -eq $startLookupDefinition) {
+    throw 'Missing helper function: Start-ResultWordLookup'
+}
+$startLookupText = $startLookupDefinition.Extent.Text
+$activeLookupPosition = $startLookupText.IndexOf(
+    '$ResultState.ActiveLookupKey = $lookupKey',
+    [StringComparison]::Ordinal
+)
+$cacheLookupPosition = $startLookupText.IndexOf(
+    'if ($ResultState.LookupCache.ContainsKey($lookupKey))',
+    [StringComparison]::Ordinal
+)
+$localLookupPosition = $startLookupText.IndexOf(
+    'if ([string]::IsNullOrWhiteSpace([string]$ResultState.LookupUrl))',
+    [StringComparison]::Ordinal
+)
+if ($activeLookupPosition -lt 0 -or
+    $cacheLookupPosition -lt 0 -or
+    $localLookupPosition -lt 0 -or
+    $activeLookupPosition -gt $cacheLookupPosition -or
+    $activeLookupPosition -gt $localLookupPosition) {
+    throw 'ActiveLookupKey must be set before cached or local lookup returns.'
 }
 
 $box = [System.Windows.Forms.RichTextBox]::new()
@@ -137,13 +171,25 @@ try {
         param([System.Collections.IDictionary]$Payload)
         [void]$protocolEvents.Add($Payload)
     }
-    $modelButton = [System.Windows.Forms.Button]::new()
+    $ocrButton = [System.Windows.Forms.Button]::new()
+    $analysisButton = [System.Windows.Forms.Button]::new()
+    $statusLabel = [System.Windows.Forms.Label]::new()
     $modelState = @{
-        Model = $modelButton
+        Id = 'smoke-model-switch'
+        OcrModel = $ocrButton
+        AnalysisModel = $analysisButton
+        Model = $analysisButton
+        OcrModelMenu = $null
+        AnalysisModelMenu = $null
         ModelMenu = $null
-        SelectedProvider = 'provider-one'
-        SelectedModel = 'vision-one'
-        AvailableModels = @(
+        Status = $statusLabel
+        SelectedOcrProvider = 'provider-one'
+        SelectedOcrModel = 'vision-one'
+        SelectedAnalysisProvider = 'analysis-one'
+        SelectedAnalysisModel = 'text-one'
+        SelectedProvider = 'analysis-one'
+        SelectedModel = 'text-one'
+        OcrModels = @(
             [pscustomobject]@{
                 Provider='provider-one'; ProviderName='Provider One'
                 Model='vision-one'; Name='Vision One'
@@ -153,42 +199,149 @@ try {
                 Model='vision-two'; Name='Vision Two'
             }
         )
+        AnalysisModels = @(
+            [pscustomobject]@{
+                Provider='analysis-one'; ProviderName='Analysis One'
+                Model='text-one'; Name='Text One'
+            },
+            [pscustomobject]@{
+                Provider='analysis-two'; ProviderName='Analysis Two'
+                Model='text-two'; Name='Text Two'
+            }
+        )
+        AvailableModels = @()
+        LookupCache = @{ quick = [pscustomobject]@{ Word = 'quick' } }
+        LookupPending = @{}
+        LookupGeneration = 0
+        LookupRequestTimer = $null
+        ActiveLookupKey = 'quick'
     }
     try {
-        Update-ResultModelSelector -ResultState $modelState
+        Update-ResultModelSelector -ResultState $modelState -Kind 'ocr'
+        Update-ResultModelSelector -ResultState $modelState -Kind 'analysis'
         Assert-Equal `
-            -Actual $modelState.ModelMenu.Items.Count `
+            -Actual $modelState.OcrModelMenu.Items.Count `
             -Expected 5 `
-            -Label 'model menu item count'
-        $alternate = @(
-            $modelState.ModelMenu.Items |
+            -Label 'OCR model menu item count'
+        Assert-Equal `
+            -Actual $modelState.AnalysisModelMenu.Items.Count `
+            -Expected 5 `
+            -Label 'analysis model menu item count'
+        $alternateOcr = @(
+            $modelState.OcrModelMenu.Items |
                 Where-Object {
                     $null -ne $_.Tag -and
                     [string]$_.Tag.Provider -eq 'provider-two' -and
                     [string]$_.Tag.Model -eq 'vision-two'
                 }
         )
-        if ($alternate.Count -ne 1) { throw 'Alternate model menu item was not created.' }
-        $alternate[0].PerformClick()
+        if ($alternateOcr.Count -ne 1) { throw 'Alternate OCR model menu item was not created.' }
+        $alternateOcr[0].PerformClick()
         Assert-Equal `
-            -Actual $modelState.SelectedModel `
+            -Actual $modelState.SelectedOcrModel `
             -Expected 'vision-two' `
-            -Label 'model menu selection'
+            -Label 'OCR model menu selection'
         Assert-Equal `
             -Actual $protocolEvents.Count `
             -Expected 1 `
-            -Label 'model protocol event count'
+            -Label 'OCR model protocol event count'
+        $firstEvent = $protocolEvents[0]
+        Assert-Equal $firstEvent.type 'model-settings' 'OCR event type'
+        Assert-Equal $firstEvent.id 'smoke-model-switch' 'OCR event capture id'
+        Assert-Equal $firstEvent.ocrProvider 'provider-two' 'OCR event provider'
+        Assert-Equal $firstEvent.ocrModel 'vision-two' 'OCR event model'
+        Assert-Equal $firstEvent.analysisProvider 'analysis-one' 'OCR event analysis provider'
+        Assert-Equal $firstEvent.analysisModel 'text-one' 'OCR event analysis model'
+
+        $statusLabel.Text = '稳定状态'
+        $alternateOcr[0].PerformClick()
         Assert-Equal `
-            -Actual $protocolEvents[0].type `
-            -Expected 'model-settings' `
-            -Label 'model protocol event type'
+            -Actual $protocolEvents.Count `
+            -Expected 1 `
+            -Label 'same OCR model event count'
         Assert-Equal `
-            -Actual $protocolEvents[0].provider `
-            -Expected 'provider-two' `
-            -Label 'model protocol provider'
+            -Actual $statusLabel.Text `
+            -Expected '稳定状态' `
+            -Label 'same OCR model status'
+
+        $alternateAnalysis = @(
+            $modelState.AnalysisModelMenu.Items |
+                Where-Object {
+                    $null -ne $_.Tag -and
+                    [string]$_.Tag.Provider -eq 'analysis-two' -and
+                    [string]$_.Tag.Model -eq 'text-two'
+                }
+        )
+        if ($alternateAnalysis.Count -ne 1) {
+            throw 'Alternate analysis model menu item was not created.'
+        }
+        $alternateAnalysis[0].PerformClick()
+        Assert-Equal `
+            -Actual $modelState.SelectedAnalysisModel `
+            -Expected 'text-two' `
+            -Label 'analysis model menu selection'
+        Assert-Equal `
+            -Actual $protocolEvents.Count `
+            -Expected 2 `
+            -Label 'combined model protocol event count'
+        $secondEvent = $protocolEvents[1]
+        Assert-Equal $secondEvent.type 'model-settings' 'analysis event type'
+        Assert-Equal $secondEvent.id 'smoke-model-switch' 'analysis event capture id'
+        Assert-Equal $secondEvent.ocrProvider 'provider-two' 'analysis event OCR provider'
+        Assert-Equal $secondEvent.ocrModel 'vision-two' 'analysis event OCR model'
+        Assert-Equal $secondEvent.analysisProvider 'analysis-two' 'analysis event provider'
+        Assert-Equal $secondEvent.analysisModel 'text-two' 'analysis event model'
+        Assert-Equal $modelState.LookupCache.Count 0 'model change lookup cache reset'
+        if ($statusLabel.Text -notlike '*重新分析*') {
+            throw 'Model change did not request an immediate host rerun in the status line.'
+        }
+
+        $statusLabel.Text = '分析完成'
+        $alternateAnalysis[0].PerformClick()
+        Assert-Equal `
+            -Actual $protocolEvents.Count `
+            -Expected 2 `
+            -Label 'same analysis model event count'
+        Assert-Equal `
+            -Actual $statusLabel.Text `
+            -Expected '分析完成' `
+            -Label 'same analysis model status'
+
+        $fakeClient = [System.Net.WebClient]::new()
+        $modelState.LookupPending['quick'] = [pscustomobject]@{
+            Key = 'quick'; Query = 'quick'; Mode = 'selection'
+            Client = $fakeClient; Task = $null
+            StartedAt = [DateTime]::UtcNow; Generation = 0
+        }
+        $modelState.ActiveLookupKey = 'quick'
+        $generationBeforeCancel = [int]$modelState.LookupGeneration
+        Cancel-ResultWordLookups -ResultState $modelState
+        Assert-Equal `
+            $modelState.LookupGeneration `
+            ($generationBeforeCancel + 1) `
+            'lookup generation increment'
+        Assert-Equal $modelState.LookupPending.Count 0 'in-flight lookup cancellation'
+        Assert-Equal $modelState.ActiveLookupKey '' 'active lookup reset'
+
+        $staleClient = [System.Net.WebClient]::new()
+        $modelState.LookupPending['stale'] = [pscustomobject]@{
+            Key = 'stale'; Query = 'stale'; Mode = 'selection'
+            Client = $staleClient; Task = $null
+            StartedAt = [DateTime]::UtcNow; Generation = 0
+        }
+        Complete-ResultWordLookupRequests -ResultState $modelState
+        Assert-Equal $modelState.LookupPending.Count 0 'stale lookup removal'
+        Assert-Equal $modelState.LookupCache.Count 0 'stale lookup not cached'
     } finally {
-        if ($null -ne $modelState.ModelMenu) { $modelState.ModelMenu.Dispose() }
-        $modelButton.Dispose()
+        if ($null -ne $modelState.OcrModelMenu) {
+            $modelState.OcrModelMenu.Dispose()
+        }
+        if ($null -ne $modelState.AnalysisModelMenu) {
+            $modelState.AnalysisModelMenu.Dispose()
+        }
+        $ocrButton.Dispose()
+        $analysisButton.Dispose()
+        $statusLabel.Dispose()
     }
 
     [ordered]@{
@@ -198,7 +351,13 @@ try {
         japaneseNegativeForm = '使わず'
         japaneseVerbStem = '渡さ'
         englishFallback = 'quick'
-        modelQuickSwitch = 'provider-two/vision-two'
+        ocrQuickSwitch = 'provider-two/vision-two'
+        analysisQuickSwitch = 'analysis-two/text-two'
+        modelSettingsEvent = 'ocr+analysis pairs'
+        sameModelNoop = $true
+        lookupCancellation = $true
+        staleLookupIgnored = $true
+        activeSelectionBeforeCache = $true
     } | ConvertTo-Json
 } finally {
     $box.Dispose()

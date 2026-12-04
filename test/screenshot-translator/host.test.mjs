@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import test from "node:test";
 
@@ -103,6 +104,10 @@ async function createHarness(options = {}) {
   const dataDir = path.join(root, "state");
   const dictionaryDataDir = path.join(root, "plugin-data", "dictionaries");
   const bundledDictionaryDir = path.join(root, "bundled-dictionaries");
+  if (options.blockDictionaryDataDir) {
+    await fs.mkdir(path.dirname(dictionaryDataDir), { recursive: true });
+    await fs.writeFile(dictionaryDataDir, "blocks dictionary initialization", "utf8");
+  }
   if (options.bundledDictionaryFiles) {
     await fs.mkdir(bundledDictionaryDir, { recursive: true });
     for (const [name, content] of Object.entries(options.bundledDictionaryFiles)) {
@@ -1121,6 +1126,125 @@ test("dictionary route accepts ECDICT CSV and exposes English-to-Chinese entries
   assert.match(imported.body.item.archiveFile, /\.csv$/);
 });
 
+test("dictionaryOnly reports unavailable dictionaries as retryable errors while normal lookup keeps the model result", async (t) => {
+  let modelCalls = 0;
+  const harness = await createHarness({
+    blockDictionaryDataDir: true,
+    stream() {
+      modelCalls += 1;
+      return (async function* modelStream() {
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({
+            words: [{
+              word: "quick",
+              dictionaryForm: "quick",
+              meaningsZh: ["动作很快"],
+            }],
+          }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const status = await harness.call("/dsh-screenshot-translator/status");
+  assert.equal(status.body.dictionaries.ready, false);
+
+  const dictionaryOnly = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryOnly.status, 503, JSON.stringify(dictionaryOnly.body));
+  assert.equal(dictionaryOnly.body.ok, false);
+  assert.equal(dictionaryOnly.body.code, "DICTIONARY_LOOKUP_FAILED");
+  assert.equal(modelCalls, 0);
+
+  const normal = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      context: "The quick fox.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(normal.status, 200, JSON.stringify(normal.body));
+  assert.equal(normal.body.state, "resolved");
+  assert.deepEqual(normal.body.word.modelMeaningsZh, ["动作很快"]);
+  assert.equal(normal.body.word.dictionarySource, "");
+  assert.equal(modelCalls, 1);
+});
+
+test("dictionaryOnly surfaces SQLite lookup failures while normal lookup remains resilient", async (t) => {
+  let modelCalls = 0;
+  const harness = await createHarness({
+    stream() {
+      modelCalls += 1;
+      return (async function* modelStream() {
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({
+            words: [{
+              word: "quick",
+              dictionaryForm: "quick",
+              meaningsZh: ["这里表示迅速"],
+            }],
+          }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const database = new DatabaseSync(
+    path.join(harness.dictionaryDataDir, "dictionaries.sqlite3"),
+  );
+  database.exec("DROP TABLE terms");
+  database.close();
+
+  const dictionaryOnly = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryOnly.status, 503, JSON.stringify(dictionaryOnly.body));
+  assert.equal(dictionaryOnly.body.code, "DICTIONARY_LOOKUP_FAILED");
+  assert.match(dictionaryOnly.body.error, /本地词典查询失败/);
+  assert.equal(modelCalls, 0);
+
+  const normal = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      context: "The quick fox.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(normal.status, 200, JSON.stringify(normal.body));
+  assert.deepEqual(normal.body.word.modelMeaningsZh, ["这里表示迅速"]);
+  assert.equal(normal.body.word.dictionarySource, "");
+  assert.equal(modelCalls, 1);
+});
+
 test("word-lookup returns the analysis model context meaning with optional dictionary enrichment", async (t) => {
   const calls = [];
   const harness = await createHarness({
@@ -1168,6 +1292,59 @@ test("word-lookup returns the analysis model context meaning with optional dicti
   });
   assert.equal(imported.status, 201, JSON.stringify(imported.body));
 
+  const dictionaryHit = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryHit.status, 200, JSON.stringify(dictionaryHit.body));
+  assert.equal(dictionaryHit.body.state, "dictionary");
+  assert.equal(dictionaryHit.body.dictionaryOnly, true);
+  assert.equal(dictionaryHit.body.word.word, "quick");
+  assert.equal(dictionaryHit.body.word.dictionarySource, "ECDICT");
+  assert.deepEqual(dictionaryHit.body.word.modelMeaningsZh, []);
+  assert.deepEqual(dictionaryHit.body.words, [dictionaryHit.body.word]);
+  assert.equal(calls.length, 0);
+
+  const dictionaryMiss = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quickly",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryMiss.status, 200, JSON.stringify(dictionaryMiss.body));
+  assert.equal(dictionaryMiss.body.state, "miss");
+  assert.equal(dictionaryMiss.body.dictionaryOnly, true);
+  assert.equal(dictionaryMiss.body.word, null);
+  assert.deepEqual(dictionaryMiss.body.words, []);
+  assert.equal(calls.length, 0);
+
+  const invalidDictionaryOnly = await harness.call(
+    "/dsh-screenshot-translator/word-lookup",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        text: "quick",
+        sourceLanguage: "en",
+        dictionaryOnly: "yes",
+      }),
+      contentType: "application/json",
+    },
+  );
+  assert.equal(invalidDictionaryOnly.status, 400);
+  assert.equal(
+    invalidDictionaryOnly.body.code,
+    "INVALID_WORD_LOOKUP_DICTIONARY_ONLY",
+  );
+  assert.equal(calls.length, 0);
+
   const matched = await harness.call("/dsh-screenshot-translator/word-lookup", {
     method: "POST",
     body: JSON.stringify({
@@ -1176,11 +1353,13 @@ test("word-lookup returns the analysis model context meaning with optional dicti
       sourceLanguage: "en",
       provider: "alpha",
       model: "text-basic",
+      dictionaryOnly: false,
     }),
     contentType: "application/json",
   });
   assert.equal(matched.status, 200, JSON.stringify(matched.body));
   assert.equal(matched.body.state, "resolved");
+  assert.equal(matched.body.dictionaryOnly, false);
   assert.equal(matched.body.provider, "alpha");
   assert.equal(matched.body.model, "text-basic");
   assert.equal(matched.body.word.word, "quick");

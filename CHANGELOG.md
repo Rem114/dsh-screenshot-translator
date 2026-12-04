@@ -12,7 +12,8 @@
 - Save model changes immediately from the settings page and wait for stored settings before serving status or capture requests.
 - Separate OCR from translation and explanation with independent model settings. Existing model settings remain compatible by using the previous model as the default for both routes.
 - Add separate OCR and analysis model selectors to the result footer. OCR changes rerun recognition on the current screenshot; analysis changes regenerate translation and explanation from the retained recognized text.
-- Defer word definitions until hover or selection, then query only the chosen word through a bounded on-demand analysis-model endpoint.
+- Defer word definitions until hover or selection, then query only the chosen word through bounded local-dictionary and analysis-model stages running in parallel.
+- Render local dictionary content immediately while the model context meaning cycles through an animated ellipsis. Preserve dictionary content when the model stage fails.
 - Rebuild the word panel around Yomitan's display hierarchy and its installed `26.11.25.0` styles: a compact headword and reading, rounded part-of-speech and dictionary tags on one left-aligned row, numbered sense headings, readable body text, example indentation, and translation provenance.
 - Put the analysis model's context-specific meaning immediately below the tag row. Keep it visible when no local dictionary entry matches.
 - Preserve SGKK's sibling example spans as separate Japanese and Chinese lines, then style Japanese examples in green and their Chinese translations in blue with consistent indentation.
@@ -21,11 +22,11 @@
 - Suppress duplicate Japanese headword-and-reading lines only when they match the dictionary's recorded reading, avoiding false removal of normal example text.
 - Render the Yomitan-style word document consistently for the initial result, hover and selection lookups, and every font-size update.
 - Replace the result-window header actions with standard settings, minimize, maximize or restore, and close controls, all aligned at the same size in the upper-right.
-- Replace the minimized result strip with a draggable circular topmost Google Translate icon centered on the window's minimize button, with edge clamping for narrow or multi-monitor working areas; left-click restores at the icon's current position and right-click exposes restore and close actions.
+- Replace the minimized result strip with a draggable circular topmost Google Translate icon centered on the window's minimize button, with edge clamping for narrow or multi-monitor working areas; left-click restores the full window at its exact pre-minimize position and size, while right-click exposes restore and close actions.
 - Keep the newest cached word selection visible when an older lookup is still pending, distinguish OCR-in-progress copy from translation-complete copy, and cancel or suppress lookups and reruns for result windows that close during startup.
 - Preserve usable partial translations when a model reaches its token limit, report terminal rerun failures in the result window, and avoid caching transient lookup HTTP or transport errors.
 - Restore a maximized result window under the pointer when its title bar is dragged, then continue normal movement.
-- Verify the controls with the real WinForms smoke at normal and 160% font scales, including maximize-drag restore, minimize-from-maximized restore, minimize-button-centered placement, circular-icon dragging, restore-at-dragged-position, background updates in the DPI-scaled icon window, region-shape checks, resize-edge suppression, footer geometry, and circular-window restoration.
+- Verify the controls with the real WinForms smoke at normal and 160% font scales, including maximize-drag restore, minimize-from-maximized restore, minimize-button-centered placement, circular-icon dragging, restore-to-original-bounds, background updates in the DPI-scaled icon window, region-shape checks, resize-edge suppression, footer geometry, and circular-window restoration.
 - Verify the Yomitan-style word document with the real WinForms helper at normal and 160% font scales, including single-value meanings, Chinese labels, example bullets, same-row rounded dictionary tags, Japanese example and translation line pairs, hover and selection lookups, and responsive recomposition.
 - Rebuild the installed SGKK dictionary index from its unchanged original ZIP so the corrected structured-content separators and canonical reading metadata apply without changing its enabled state or priority.
 - Andy approved the real-environment test result and PR merge on 2026-12-03.

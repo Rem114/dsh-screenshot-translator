@@ -37,6 +37,7 @@ $requiredFunctions = @(
     'Get-ResultModelButtonText',
     'Cancel-ResultWordLookups',
     'Complete-ResultWordLookupRequests',
+    'Update-ResultLookupAnimation',
     'Update-ResultModelSelector'
 )
 $functionAsts = @(

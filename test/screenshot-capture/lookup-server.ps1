@@ -13,6 +13,53 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $encoding = [System.Text.UTF8Encoding]::new($false)
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public static class DshLookupConcurrentResponse
+{
+    public static void SendAfter(
+        TcpClient client,
+        string json,
+        int statusCode,
+        int delayMilliseconds
+    )
+    {
+        Thread thread = new Thread(delegate()
+        {
+            try
+            {
+                if (delayMilliseconds > 0) Thread.Sleep(delayMilliseconds);
+                byte[] body = Encoding.UTF8.GetBytes(json);
+                string reason = statusCode == 503 ? "Service Unavailable" : "OK";
+                string headers =
+                    "HTTP/1.1 " + statusCode + " " + reason + "\r\n" +
+                    "Content-Type: application/json; charset=utf-8\r\n" +
+                    "Connection: close\r\n" +
+                    "Content-Length: " + body.Length + "\r\n\r\n";
+                byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
+                NetworkStream stream = client.GetStream();
+                stream.Write(headerBytes, 0, headerBytes.Length);
+                stream.Write(body, 0, body.Length);
+                stream.Flush();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                client.Close();
+            }
+        });
+        thread.IsBackground = true;
+        thread.Start();
+    }
+}
+'@
+
 function Read-HttpRequest {
     param([System.Net.Sockets.TcpClient]$Client)
 
@@ -72,10 +119,131 @@ function Get-LookupResponse {
     param($Request)
 
     $text = [string]$Request.text
+    $dictionaryOnly = (
+        $null -ne $Request.PSObject.Properties['dictionaryOnly'] -and
+        $Request.dictionaryOnly -eq $true
+    )
+    if ($dictionaryOnly) {
+        if ($text -eq 'quick') {
+            return [ordered]@{
+                ok = $true
+                state = 'dictionary-hit'
+                words = @(
+                    [ordered]@{
+                        word = 'quick'
+                        dictionaryForm = 'quick'
+                        phonetic = 'kwɪk'
+                        partOfSpeech = '形容词 (Adjective) · 程度副词'
+                        meaningsZh = @(@'
+🔈 UK/US: /kwɪk/
+① SPEED (A1)
+moving fast or doing something in a short time
+快的；迅速的；敏捷的
+• She gave him a quick glance.
+她迅速瞥了他一眼。
+• a quick learner
+学得快的人
+• quick dictionary example 01
+词典滚动测试 01
+• quick dictionary example 02
+词典滚动测试 02
+• quick dictionary example 03
+词典滚动测试 03
+• quick dictionary example 04
+词典滚动测试 04
+• quick dictionary example 05
+词典滚动测试 05
+• quick dictionary example 06
+词典滚动测试 06
+• quick dictionary example 07
+词典滚动测试 07
+• quick dictionary example 08
+词典滚动测试 08
+• quick dictionary example 09
+词典滚动测试 09
+• quick dictionary example 10
+词典滚动测试 10
+• quick dictionary example 11
+词典滚动测试 11
+• quick dictionary example 12
+词典滚动测试 12
+'@)
+                        modelMeaningsZh = @()
+                        definitionEn = 'moving fast or doing something in a short time'
+                        dictionarySource = 'OALD 10'
+                        dictionaryAttribution = 'Oxford University Press'
+                        dictionaryHeadword = 'quick'
+                    }
+                )
+            }
+        }
+        if ($text -eq 'lazy') {
+            return [ordered]@{
+                ok = $true
+                state = 'dictionary-hit'
+                words = @(
+                    [ordered]@{
+                        word = 'lazy'
+                        dictionaryForm = 'lazy'
+                        phonetic = 'ˈleɪzi'
+                        partOfSpeech = 'adj.'
+                        meaningsZh = @('懒惰的')
+                        modelMeaningsZh = @()
+                        definitionEn = 'not willing to work'
+                        dictionarySource = 'OALD 10'
+                        dictionaryHeadword = 'lazy'
+                    }
+                )
+            }
+        }
+        if ($text -eq 'brown') {
+            return [ordered]@{
+                ok = $true
+                state = 'dictionary-hit'
+                delay = 500
+                words = @(
+                    [ordered]@{
+                        word = 'brown'
+                        dictionaryForm = 'brown'
+                        phonetic = 'braʊn'
+                        partOfSpeech = '形容词'
+                        meaningsZh = @('棕色的')
+                        modelMeaningsZh = @()
+                        definitionEn = 'having a brown color'
+                        dictionarySource = 'OALD 10'
+                        dictionaryHeadword = 'brown'
+                    }
+                )
+            }
+        }
+        if ($text -eq 'jumps') {
+            return [ordered]@{
+                ok = $true
+                state = 'dictionary-hit'
+                delay = 700
+                words = @(
+                    [ordered]@{
+                        word = 'jumps'
+                        dictionaryForm = 'jump'
+                        phonetic = 'dʒʌmps'
+                        partOfSpeech = '动词'
+                        meaningsZh = @('跳跃')
+                        modelMeaningsZh = @()
+                        definitionEn = 'springs into the air'
+                        dictionarySource = 'OALD 10'
+                        dictionaryHeadword = 'jump'
+                    }
+                )
+            }
+        }
+        return [ordered]@{ ok = $true; state = 'dictionary-miss'; word = $null; words = @() }
+    }
+
     if ($text -eq 'quick') {
         return [ordered]@{
             ok = $true
             state = 'resolved'
+            delay = 5000
             words = @(
                 [ordered]@{
                     word = 'quick'
@@ -91,6 +259,30 @@ moving fast or doing something in a short time
 她迅速瞥了他一眼。
 • a quick learner
 学得快的人
+• quick dictionary example 01
+词典滚动测试 01
+• quick dictionary example 02
+词典滚动测试 02
+• quick dictionary example 03
+词典滚动测试 03
+• quick dictionary example 04
+词典滚动测试 04
+• quick dictionary example 05
+词典滚动测试 05
+• quick dictionary example 06
+词典滚动测试 06
+• quick dictionary example 07
+词典滚动测试 07
+• quick dictionary example 08
+词典滚动测试 08
+• quick dictionary example 09
+词典滚动测试 09
+• quick dictionary example 10
+词典滚动测试 10
+• quick dictionary example 11
+词典滚动测试 11
+• quick dictionary example 12
+词典滚动测试 12
 '@)
                     modelMeaningsZh = @('此处形容动作轻快')
                     definitionEn = 'moving fast or doing something in a short time'
@@ -128,18 +320,29 @@ moving fast or doing something in a short time
     }
     if ($text -eq 'lazy') {
         return [ordered]@{
+            ok = $false
+            state = 'error'
+            error = 'context model failed'
+            words = @()
+            status = 503
+            delay = 350
+        }
+    }
+    if ($text -eq 'jumps') {
+        return [ordered]@{
             ok = $true
+            state = 'resolved'
             words = @(
                 [ordered]@{
-                    word = 'lazy'
-                    dictionaryForm = 'lazy'
-                    phonetic = 'ˈleɪzi'
-                    partOfSpeech = 'adj.'
-                    meaningsZh = @('懒惰的')
-                    modelMeaningsZh = @('此处形容懒狗')
-                    definitionEn = 'not willing to work'
-                    dictionarySource = ''
-                    dictionaryHeadword = ''
+                    word = 'jumps'
+                    dictionaryForm = 'jump'
+                    phonetic = 'dʒʌmps'
+                    partOfSpeech = '动词'
+                    meaningsZh = @('跳跃')
+                    modelMeaningsZh = @('这里表示狐狸跃过狗')
+                    definitionEn = 'springs into the air'
+                    dictionarySource = 'OALD 10'
+                    dictionaryHeadword = 'jump'
                 }
             )
         }
@@ -215,6 +418,7 @@ try {
     [System.IO.File]::WriteAllText($ReadyPath, 'ready', $encoding)
     while ($true) {
         $client = $listener.AcceptTcpClient()
+        $clientOwned = $true
         try {
             $body = Read-HttpRequest -Client $client
             if (-not [string]::IsNullOrWhiteSpace($body)) {
@@ -227,6 +431,7 @@ try {
                 $response = Get-LookupResponse -Request $request
                 if ($response.Contains('drop') -and [bool]$response.drop) {
                     $client.Close()
+                    $clientOwned = $false
                     continue
                 }
                 $statusCode = if ($response.Contains('status')) {
@@ -234,11 +439,28 @@ try {
                 } else {
                     200
                 }
+                $delayMilliseconds = if ($response.Contains('delay')) {
+                    [int]$response.delay
+                } else {
+                    0
+                }
                 $response.Remove('status')
                 $response.Remove('drop')
+                $response.Remove('delay')
+                $json = $response | ConvertTo-Json -Compress -Depth 8
+                if ($delayMilliseconds -gt 0) {
+                    [DshLookupConcurrentResponse]::SendAfter(
+                        $client,
+                        $json,
+                        $statusCode,
+                        $delayMilliseconds
+                    )
+                    $clientOwned = $false
+                    continue
+                }
                 Write-HttpResponse `
                     -Client $client `
-                    -Json ($response | ConvertTo-Json -Compress -Depth 8) `
+                    -Json $json `
                     -StatusCode $statusCode
             } else {
                 Write-HttpResponse -Client $client -Json '{"ok":false,"error":"Missing request body"}'
@@ -251,7 +473,7 @@ try {
                 )
             } catch {}
         } finally {
-            $client.Dispose()
+            if ($clientOwned) { $client.Dispose() }
         }
     }
 } finally {

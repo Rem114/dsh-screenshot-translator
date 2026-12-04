@@ -112,7 +112,20 @@ function Wait-DescendantBoundsStable {
         }
         Start-Sleep -Milliseconds 70
     }
-    throw "Timed out waiting for stable $Description geometry."
+    $diagnostics = New-Object System.Collections.Generic.List[string]
+    foreach ($text in @($Texts)) {
+        $bounds = $currentBounds[$text]
+        [void]$diagnostics.Add(
+            ('{0}:count={1};bounds={2},{3}-{4},{5}' -f
+                $text,
+                [DshCaptureSmokeNative]::CountDescendantByText($Parent, $text),
+                $bounds.Left, $bounds.Top, $bounds.Right, $bounds.Bottom)
+        )
+    }
+    throw (
+        "Timed out waiting for stable $Description geometry: " +
+        ($diagnostics -join '; ')
+    )
 }
 
 function Read-LogSafe {
@@ -835,6 +848,10 @@ $summary = [ordered]@{
     lookupErrorMessages = $false; modelContextDeduplicated = $false
     rerunTerminalStatus = $false; resultWindowClosedEvent = $false
     ocrPhaseStatus = $false; stableTagGeometry = $false
+    dictionaryFirst = $false; animatedEllipsis = $false
+    dictionaryRetainedOnModelFailure = $false
+    dictionaryMergedAfterModel = $false; redundantDictionaryCanceled = $false
+    progressiveViewPreserved = $false
 }
 
 try {
@@ -1532,10 +1549,10 @@ moving fast or doing something in a short time
                 $restoredFromMinimizedBounds = $candidateRestoredBounds
                 return (
                     [Math]::Abs(
-                        $candidateRestoredBounds.Left - $draggedMinimizedBounds.Left
+                        $candidateRestoredBounds.Left - $preMinimizePhysicalBounds.Left
                     ) -le 2 -and
                     [Math]::Abs(
-                        $candidateRestoredBounds.Top - $draggedMinimizedBounds.Top
+                        $candidateRestoredBounds.Top - $preMinimizePhysicalBounds.Top
                     ) -le 2 -and
                     [Math]::Abs(
                         ($candidateRestoredBounds.Right - $candidateRestoredBounds.Left) -
@@ -1557,10 +1574,10 @@ moving fast or doing something in a short time
             }
         }
         if ([Math]::Abs(
-                $restoredFromMinimizedBounds.Left - $draggedMinimizedBounds.Left
+                $restoredFromMinimizedBounds.Left - $preMinimizePhysicalBounds.Left
             ) -gt 2 -or
             [Math]::Abs(
-                $restoredFromMinimizedBounds.Top - $draggedMinimizedBounds.Top
+                $restoredFromMinimizedBounds.Top - $preMinimizePhysicalBounds.Top
             ) -gt 2 -or
             [Math]::Abs(
                 ($restoredFromMinimizedBounds.Right - $restoredFromMinimizedBounds.Left) -
@@ -1570,16 +1587,13 @@ moving fast or doing something in a short time
                 ($restoredFromMinimizedBounds.Bottom - $restoredFromMinimizedBounds.Top) -
                 $expectedRestoreHeight
             ) -gt 2) {
-            $expectedRestoreWidth =
-                $preMinimizePhysicalBounds.Right - $preMinimizePhysicalBounds.Left
-            $expectedRestoreHeight =
-                $preMinimizePhysicalBounds.Bottom - $preMinimizePhysicalBounds.Top
             throw (
-                "The floating window did not restore at the icon position and original size: " +
+                "The floating window did not restore to the original pre-minimize bounds: " +
                 "actual=$($restoredFromMinimizedBounds.Left),$($restoredFromMinimizedBounds.Top)-" +
                 "$($restoredFromMinimizedBounds.Right),$($restoredFromMinimizedBounds.Bottom); " +
-                "icon=$($draggedMinimizedBounds.Left),$($draggedMinimizedBounds.Top); " +
-                "expectedSize=${expectedRestoreWidth}x${expectedRestoreHeight}"
+                "expected=$($preMinimizePhysicalBounds.Left),$($preMinimizePhysicalBounds.Top)-" +
+                "$($preMinimizePhysicalBounds.Right),$($preMinimizePhysicalBounds.Bottom); " +
+                "icon=$($draggedMinimizedBounds.Left),$($draggedMinimizedBounds.Top)"
             )
         }
         $summary.windowCaptionControls = $true
@@ -1880,7 +1894,7 @@ moving fast or doing something in a short time
         $unmatchedReady = $false
         while ([DateTime]::UtcNow -lt $unmatchedDeadline) {
             $unmatchedObserved = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
-            if ($unmatchedObserved.Contains('未找到“over”的语境释义')) {
+            if ($unmatchedObserved.Contains('未找到“over”的词典释义或语境释义')) {
                 $unmatchedReady = $true
                 break
             }
@@ -1892,32 +1906,53 @@ moving fast or doing something in a short time
         }
 
         if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'brown')) {
-            throw 'Could not select the model-only word brown.'
+            throw 'Could not select the model-first word brown.'
         }
-        Wait-Until -Timeout $TimeoutSeconds -Description 'model-only lookup result' -Condition {
+        Wait-Until -Timeout $TimeoutSeconds -Description 'model-only result before dictionary' -Condition {
             $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
             return ($text.Contains('这里指狐狸毛色是棕色') -and $text.Contains('/braʊn/') -and
                 $text.Contains('形容词') -and -not $text.Contains('未找到“brown”'))
         }
+        $modelFirstText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        if ($modelFirstText.Contains('OALD 10')) {
+            throw 'The delayed dictionary response completed before the model-first assertion.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'late dictionary merge' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            return ($text.Contains('这里指狐狸毛色是棕色') -and
+                $text.Contains('棕色的') -and $text.Contains('OALD 10'))
+        }
         $modelOnlyText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
         $modelOnlyGeometry = Wait-DescendantBoundsStable `
             -Parent $resultWindow `
-            -Texts @('形容词') `
+            -Texts @('形容词', 'OALD 10') `
             -Timeout $TimeoutSeconds `
-            -Description 'model-only tag'
+            -Description 'merged dictionary tag'
         $modelOnlyTagBounds = $modelOnlyGeometry['形容词']
         if (($modelOnlyTagBounds.Right - $modelOnlyTagBounds.Left) -le 0 -or
             ($modelOnlyTagBounds.Bottom - $modelOnlyTagBounds.Top) -le 0) {
-            throw 'The model-only lookup did not render a native part-of-speech pill.'
+            throw 'The merged lookup did not render a native part-of-speech pill.'
         }
         $contextOccurrenceCount = [regex]::Matches(
             $modelOnlyText,
             [regex]::Escape('这里指狐狸毛色是棕色')
         ).Count
         if ($contextOccurrenceCount -ne 1) {
-            throw "The model-only context meaning appeared $contextOccurrenceCount times."
+            throw "The model context meaning appeared $contextOccurrenceCount times."
+        }
+        $mergeLog = Read-LogSafe $logPath
+        $brownModelIndex = $mergeLog.LastIndexOf(
+            'On-demand word lookup succeeded for brown:'
+        )
+        $brownDictionaryIndex = $mergeLog.LastIndexOf(
+            'Dictionary-only lookup completed for brown: success=True; hit=True'
+        )
+        if ($brownModelIndex -lt 0 -or $brownDictionaryIndex -le $brownModelIndex -or
+            -not $mergeLog.Contains('Merged late dictionary data into completed model lookup for brown.')) {
+            throw 'A late dictionary hit was not merged into the model-first cached result.'
         }
         $summary.modelOnlyLookupFallback = $true
+        $summary.dictionaryMergedAfterModel = $true
 
         if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'fox')) {
             throw 'Could not select fox for the HTTP error lookup.'
@@ -1947,10 +1982,12 @@ moving fast or doing something in a short time
             throw 'Could not select dog for the transport failure lookup.'
         }
         Wait-Until -Timeout $TimeoutSeconds -Description 'transport lookup request' -Condition {
-            (Read-LogSafe $logPath).Contains('On-demand word lookup failed for dog;')
+            (Read-LogSafe $logPath).Contains('On-demand model lookup failed for dog;')
         }
         Wait-Until -Timeout $TimeoutSeconds -Description 'transport lookup failure' -Condition {
-            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)).Contains('词义查询失败')
+            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)).Contains(
+                '语境释义加载失败'
+            )
         }
         if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'brown')) {
             throw 'Could not select brown again for the cache check.'
@@ -1963,19 +2000,140 @@ moving fast or doing something in a short time
         Start-Sleep -Milliseconds 250
 
         $quickLookupLogBefore = (Read-LogSafe $logPath).Length
+        $progressiveDictionaryMarker = 'quick dictionary example 01'
         if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'quick')) {
             throw 'Could not select quick in the top original control.'
         }
-        Wait-Until -Timeout $TimeoutSeconds -Description 'selection dictionary lookup' -Condition {
+        Wait-Until -Timeout $TimeoutSeconds -Description 'dictionary-first lookup state' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            return ($text.Contains($progressiveDictionaryMarker) -and
+                $text -match '正在查询语境释义\.+')
+        }
+        $firstDictionaryText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        $firstEllipsis = [regex]::Match(
+            $firstDictionaryText,
+            '正在查询语境释义(\.+)'
+        ).Groups[1].Value
+        Wait-Until -Timeout $TimeoutSeconds -Description 'animated lookup ellipsis' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            $match = [regex]::Match($text, '正在查询语境释义(\.+)')
+            return (
+                $text.Contains($progressiveDictionaryMarker) -and
+                $match.Success -and
+                $match.Groups[1].Value -ne $firstEllipsis
+            )
+        }
+        $animatedDictionaryText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+        $animatedEllipsis = [regex]::Match(
+            $animatedDictionaryText,
+            '正在查询语境释义(\.+)'
+        ).Groups[1].Value
+        if (-not $animatedDictionaryText.Contains($progressiveDictionaryMarker) -or
+            $animatedEllipsis -eq $firstEllipsis) {
+            throw 'Dictionary content did not precede a changing context-loading ellipsis.'
+        }
+        $summary.dictionaryFirst = $true
+        $summary.animatedEllipsis = $true
+
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText(
+            $resultWindow,
+            $progressiveDictionaryMarker,
+            'moving fast'
+        )) {
+            throw 'Could not select dictionary text for the progressive view test.'
+        }
+        $wordScrollBeforeProgressive = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            $progressiveDictionaryMarker
+        )
+        if (-not [DshCaptureSmokeNative]::WheelDescendantByText(
+            $resultWindow,
+            $progressiveDictionaryMarker,
+            -240
+        )) {
+            throw 'Could not scroll the provisional dictionary content.'
+        }
+        Wait-Until -Timeout 5 -Description 'progressive dictionary scroll' -Condition {
+            [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+                $resultWindow,
+                $progressiveDictionaryMarker
+            ) -gt $wordScrollBeforeProgressive
+        }
+        $visibleLineBeforeRefresh = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+            $resultWindow,
+            $progressiveDictionaryMarker
+        )
+        $ellipsisBeforeRefresh = [regex]::Match(
+            ([DshCaptureSmokeNative]::GetDescendantText($resultWindow)),
+            '正在查询语境释义(\.+)'
+        ).Groups[1].Value
+        Wait-Until -Timeout 5 -Description 'progressive refresh preserves view' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            $ellipsis = [regex]::Match(
+                $text,
+                '正在查询语境释义(\.+)'
+            ).Groups[1].Value
+            $selection = [DshCaptureSmokeNative]::GetDescendantSelectedText(
+                $resultWindow,
+                $progressiveDictionaryMarker
+            )
+            $line = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+                $resultWindow,
+                $progressiveDictionaryMarker
+            )
+            return (
+                $ellipsis -ne $ellipsisBeforeRefresh -and
+                $selection -eq 'moving fast' -and
+                $line -eq $visibleLineBeforeRefresh
+            )
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+            $resultWindow,
+            '意思拆解'
+        )) {
+            throw 'Could not switch away from Words during progressive lookup.'
+        }
+        $summary.progressiveViewPreserved = $true
+
+        Wait-Until -Timeout $TimeoutSeconds -Description 'selection dictionary and model lookup' -Condition {
             $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
             $logText = Read-LogSafe $logPath
             return ($text.Contains('/kwɪk/') -and $text.Contains('moving fast') -and
                 $text.Contains('此处形容动作轻快') -and
+                $text -notmatch '正在查询语境释义\.+' -and
                 $logText.Contains('section=words'))
         }
         $selectedText = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
         if ($selectedText.Contains('not willing to work')) {
             throw 'Selected word pane retained another entry.'
+        }
+        $visibleMeaningBounds = [DshCaptureSmokeNative]::GetDescendantBoundsForText(
+            $resultWindow,
+            '这句话用轻快的节奏描写'
+        )
+        if (($visibleMeaningBounds.Right - $visibleMeaningBounds.Left) -le 0 -or
+            ($visibleMeaningBounds.Bottom - $visibleMeaningBounds.Top) -le 0) {
+            throw 'A model completion forced the user away from the Meaning tab.'
+        }
+        if (-not [DshCaptureSmokeNative]::ClickDescendantByText(
+            $resultWindow,
+            '单词释义'
+        )) {
+            throw 'Could not return to Words after the view-preservation check.'
+        }
+        $restoreWordTopDeadline = [DateTime]::UtcNow.AddSeconds(5)
+        while ([DateTime]::UtcNow -lt $restoreWordTopDeadline) {
+            $firstVisible = [DshCaptureSmokeNative]::GetFirstVisibleLineForText(
+                $resultWindow,
+                $progressiveDictionaryMarker
+            )
+            if ($firstVisible -le 0) { break }
+            [void][DshCaptureSmokeNative]::WheelDescendantByText(
+                $resultWindow,
+                $progressiveDictionaryMarker,
+                120
+            )
+            Start-Sleep -Milliseconds 60
         }
         $quickTagGeometry = Wait-DescendantBoundsStable `
             -Parent $resultWindow `
@@ -2055,6 +2213,45 @@ moving fast or doing something in a short time
             throw 'The context meaning was not rendered above dictionary senses.'
         }
         $summary.stableTagGeometry = $true
+
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'lazy')) {
+            throw 'Could not select lazy for the dictionary-preservation test.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'dictionary hit before model failure' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            return ($text.Contains('懒惰的') -and $text -match '正在查询语境释义\.+')
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'model failure with retained dictionary' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            return ($text.Contains('语境释义加载失败：context model failed') -and
+                $text.Contains('懒惰的') -and
+                -not $text.Contains('未找到“lazy”'))
+        }
+        $summary.dictionaryRetainedOnModelFailure = $true
+
+        $jumpsLogBefore = (Read-LogSafe $logPath).Length
+        if (-not [DshCaptureSmokeNative]::SelectDescendantText($resultWindow, $originalMarker, 'jumps')) {
+            throw 'Could not select jumps for redundant dictionary cancellation.'
+        }
+        Wait-Until -Timeout $TimeoutSeconds -Description 'model result with dictionary data' -Condition {
+            $text = [DshCaptureSmokeNative]::GetDescendantText($resultWindow)
+            return ($text.Contains('这里表示狐狸跃过狗') -and
+                $text.Contains('OALD 10') -and $text.Contains('跳跃'))
+        }
+        Start-Sleep -Milliseconds 900
+        $jumpsLog = Read-LogSafe $logPath
+        $jumpsNewLog = $jumpsLog.Substring(
+            [Math]::Min($jumpsLogBefore, $jumpsLog.Length)
+        )
+        if (-not $jumpsNewLog.Contains(
+            'Canceled redundant dictionary-only lookup for jumps;'
+        ) -or $jumpsNewLog.Contains(
+            'Dictionary-only lookup completed for jumps:'
+        )) {
+            throw 'A redundant dictionary request survived a dictionary-bearing model result.'
+        }
+        $summary.redundantDictionaryCanceled = $true
+
         Wait-Until -Timeout $TimeoutSeconds -Description 'lookup request protocol log' -Condition {
             if (-not [System.IO.File]::Exists($lookupRequestLog)) { return $false }
             $lines = @([System.IO.File]::ReadAllLines($lookupRequestLog) | Where-Object {
@@ -2072,18 +2269,56 @@ moving fast or doing something in a short time
         $overRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'over' })
         $foxRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'fox' })
         $dogRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'dog' })
-        if ($quickRequests.Count -ne 1 -or $brownRequests.Count -ne 1 -or
-            $overRequests.Count -ne 1 -or $foxRequests.Count -ne 1 -or
-            $dogRequests.Count -ne 1) {
+        $lazyRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'lazy' })
+        $jumpsRequests = @($lookupRequests | Where-Object { [string]$_.text -eq 'jumps' })
+        $quickDictionaryRequests = @(
+            $quickRequests | Where-Object {
+                $null -ne $_.PSObject.Properties['dictionaryOnly'] -and
+                $_.dictionaryOnly -eq $true
+            }
+        )
+        $quickModelRequests = @(
+            $quickRequests | Where-Object {
+                $null -eq $_.PSObject.Properties['dictionaryOnly'] -or
+                $_.dictionaryOnly -ne $true
+            }
+        )
+        if ($quickRequests.Count -ne 2 -or $quickDictionaryRequests.Count -ne 1 -or
+            $quickModelRequests.Count -ne 1 -or
+            $brownRequests.Count -ne 2 -or $overRequests.Count -ne 2 -or
+            $foxRequests.Count -ne 2 -or $dogRequests.Count -ne 2 -or
+            $lazyRequests.Count -ne 2 -or $jumpsRequests.Count -ne 2) {
             throw (
-                'Lookup cache/error counts were incorrect: quick={0}; brown={1}; over={2}; fox={3}; dog={4}' -f
-                $quickRequests.Count, $brownRequests.Count, $overRequests.Count,
-                $foxRequests.Count, $dogRequests.Count
+                'Lookup cache/progressive counts were incorrect: quick={0} ({1} dictionary, {2} model); brown={3}; over={4}; fox={5}; dog={6}; lazy={7}; jumps={8}' -f
+                $quickRequests.Count, $quickDictionaryRequests.Count,
+                $quickModelRequests.Count, $brownRequests.Count, $overRequests.Count,
+                $foxRequests.Count, $dogRequests.Count, $lazyRequests.Count,
+                $jumpsRequests.Count
             )
         }
         $summary.lookupErrorMessages = $true
         $summary.modelContextDeduplicated = $true
-        $quickRequest = $quickRequests[0]
+        $quickDictionaryRequest = $quickDictionaryRequests[0]
+        if ($quickDictionaryRequest.dictionaryOnly -ne $true) {
+            throw 'Dictionary-first request did not include dictionaryOnly=true.'
+        }
+        $dictionaryPropertyNames = @(
+            $quickDictionaryRequest.PSObject.Properties.Name | Sort-Object
+        )
+        $expectedDictionaryPropertyNames = @(
+            'dictionaryOnly', 'sourceLanguage', 'text'
+        ) | Sort-Object
+        if (($dictionaryPropertyNames -join ',') -ne
+            ($expectedDictionaryPropertyNames -join ',')) {
+            throw (
+                'Dictionary-only POST contained unexpected fields: {0}' -f
+                ($dictionaryPropertyNames -join ',')
+            )
+        }
+        $quickRequest = $quickModelRequests[0]
+        if ($null -ne $quickRequest.PSObject.Properties['dictionaryOnly']) {
+            throw 'Model request unexpectedly included dictionaryOnly.'
+        }
         foreach ($propertyName in @('text', 'context', 'sourceLanguage', 'provider', 'model')) {
             if ([string]::IsNullOrWhiteSpace([string]$quickRequest.$propertyName)) {
                 throw "Lookup POST body is missing $propertyName."

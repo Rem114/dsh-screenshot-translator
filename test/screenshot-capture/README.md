@@ -122,25 +122,32 @@ A structured success result has this shape:
 
 The analysis result keeps word definitions lazy. The word tab initially shows one
 short prompt and never renders the structured `words` array as a preloaded list.
-Hovering or selecting text posts to the host URL from `lookupUrl`,
-`wordLookup.url`, or `structured.wordLookup.url`:
+Hovering or selecting text starts two requests concurrently against the host URL
+from `lookupUrl`, `wordLookup.url`, or `structured.wordLookup.url`. The
+dictionary-only request adds `dictionaryOnly:true`:
 
 ```json
-{"text":"quick","context":"The quick brown fox jumps over the lazy dog.","sourceLanguage":"en","provider":"analysis-provider","model":"analysis-model"}
+{"text":"quick","sourceLanguage":"en","dictionaryOnly":true}
 ```
 
-The accepted success response contains either a singular `word` object, a `words`
-array, or both:
+The dictionary-only body intentionally omits `context`, `provider`, and `model` so
+local lookup does not depend on analysis-model configuration. The normal model
+request carries the full context and model pair without `dictionaryOnly`. The accepted
+success response contains either a singular `word` object, a `words` array, or both:
 
 ```json
 {"ok":true,"state":"resolved","word":{...},"words":[{...}],"sourceLanguage":"en","provider":"analysis-provider","model":"analysis-model"}
 ```
 
-The helper displays and caches the returned word per capture. A repeated lookup
-does not issue another request. If the host omits a lookup URL, older results still
-resolve from preloaded `structured.words` or `structured.lookupWords`. A lookup
-with no usable definition or model meaning shows a small recovery line rather than
-a generic not-found card.
+A dictionary hit renders immediately. While the model leg is pending, the context
+meaning area cycles through one to three dots using the existing lookup timer. A
+dictionary miss keeps the selected headword with the same loading placeholder. When
+the model succeeds, the combined word replaces the provisional state. If the model
+fails after a dictionary hit, the dictionary content remains visible with a clear
+context-loading error. Successful final and dictionary-miss responses retain the
+existing cache and stale-generation rules. If the host omits a lookup URL, older
+results still resolve from preloaded `structured.words` or
+`structured.lookupWords`.
 
 The model's contextual meaning always appears immediately below the native tag
 row. This remains true for a model-only word with no dictionary source or local
@@ -200,10 +207,10 @@ does not accumulate nested scroll tracks. Wheel, touchpad, and keyboard scrollin
 continue to work. It remains one draggable window on both wide and narrow screens.
 Dragging the title while maximized restores the window beneath the pointer and
 continues the move. Minimizing swaps the same window to a draggable circular
-topmost Google Translate icon at the original result-window position. Left-click
-restores the result at the icon's current position and the right-click menu
-provides restore and close actions. There are no separate word or meaning forms to
-manage.
+topmost Google Translate icon centered on the minimize button. Moving the icon does
+not change the saved restore bounds. A left-click restores the full window to its
+exact pre-minimize position and size, or restores it maximized when it was
+maximized. The right-click menu provides restore and close actions.
 
 ## Control files
 
@@ -284,13 +291,19 @@ result, and verifies through the actual child-window text that:
 - `recognizedText` appears in the pinned original area at the top;
 - `translationZh` and the three tab labels appear in the same window;
 - the initial word tab shows only its lightweight prompt and preloads no definition;
-- hover and selection POST the exact `{text,context,sourceLanguage,provider,model}`
-  body to the result lookup URL and render the returned word asynchronously;
+- hover and selection launch the normal model request and a parallel
+  `dictionaryOnly:true` request;
+- a delayed model response proves dictionary content renders first while the
+  context placeholder cycles through different ellipsis lengths;
+- a model failure after a dictionary hit leaves the dictionary content visible with
+  a context-load error;
 - the returned model context meaning appears above dictionary senses and remains
   visible for a model-only response with no local dictionary source;
 - part-of-speech and dictionary-source labels render as native rounded pills on one
   left-aligned row;
 - repeated lookup of the same word uses cache without another POST;
+- a cached model-only result retries dictionary enrichment when the earlier local
+  lookup failed;
 - successful miss responses are cached, while HTTP and transport failures show
   their server/client message and remain retryable;
 - a model-only meaning is rendered once even when older responses also repeat it
@@ -318,7 +331,7 @@ result, and verifies through the actual child-window text that:
   scaled with the DPI and working area of the monitor containing the clicked
   minimize button;
 - moving the circular icon does not trigger its restore action, and a later
-  synthesized button click restores the full window at the icon's current position;
+  synthesized button click restores the full window at its original pre-minimize bounds;
 - the icon window is a tabbable push-button with an accessible `谷歌翻译图标`
   label and restores with either Enter or a synthesized button click;
 - minimizing from a maximized window restores it as maximized;

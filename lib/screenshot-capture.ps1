@@ -1935,6 +1935,28 @@ function Set-ResultPane {
         }
     }
     $ResultState.ActivePane = $Kind
+    if ($Kind -eq 'words' -and $null -ne $ResultState.WordPanel -and
+        -not $ResultState.WordPanel.IsDisposed) {
+        if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
+            $ResultState.Form.PerformLayout()
+        }
+        $ResultState.WordPanel.CreateControl()
+        foreach ($row in $ResultState.WordTagRows.ToArray()) {
+            if ($null -eq $row -or $null -eq $row.Layout -or $row.Layout.IsDisposed) {
+                continue
+            }
+            $row.Layout.CreateControl()
+            foreach ($tag in $row.Layout.Controls) {
+                if ($null -ne $tag -and -not $tag.IsDisposed) {
+                    $tag.CreateControl()
+                }
+            }
+            $row.Layout.Visible = $true
+        }
+        $ResultState.WordPanel.PerformLayout()
+        Refresh-ResultWordTagPositions -ResultState $ResultState
+        Queue-ResultWordTagPositionRefresh -ResultState $ResultState
+    }
 }
 
 function New-CollapsibleResultSection {
@@ -2379,6 +2401,9 @@ function Update-ResultWordTagPositions {
         return
     }
     $body = $ResultState.WordBody
+    if (-not $body.Visible -or $body.ClientSize.Height -le 8) {
+        return
+    }
     $text = [string]$body.Text
     foreach ($row in $ResultState.WordTagRows.ToArray()) {
         if ($null -eq $row -or $null -eq $row.Layout -or $row.Layout.IsDisposed) {
@@ -2865,7 +2890,8 @@ function Show-ResultWordLookupNotice {
         [string]$Query,
         [string]$BodyText,
         [string]$SummaryText,
-        [bool]$EnableSpeech = $false
+        [bool]$EnableSpeech = $false,
+        [switch]$PreserveView
     )
 
     $wordBody = $ResultState.WordBody
@@ -2881,7 +2907,9 @@ function Show-ResultWordLookupNotice {
     $wordBody.SelectionStart = 0
     $wordBody.SelectionLength = 0
     $wordBody.ScrollToCaret()
-    Set-ResultPane -ResultState $ResultState -Kind 'words'
+    if (-not $PreserveView) {
+        Set-ResultPane -ResultState $ResultState -Kind 'words'
+    }
     Set-ResultWordTags -ResultState $ResultState -Entries @()
     Refresh-ResultWordTagPositions -ResultState $ResultState
     Queue-ResultWordTagPositionRefresh -ResultState $ResultState
@@ -2897,7 +2925,10 @@ function Show-ResultWordLookupEntry {
         [hashtable]$ResultState,
         $Entry,
         [string]$Query,
-        [string]$Mode = 'lookup'
+        [string]$Mode = 'lookup',
+        [string]$ContextOverride = '',
+        [switch]$SkipLog,
+        [switch]$PreserveView
     )
 
     $entryData = Get-WordLookupData -Entries @($Entry) -MaximumEntries 1
@@ -2911,12 +2942,26 @@ function Show-ResultWordLookupEntry {
     }
 
     $resolvedEntry = $entryData.Entries[0]
+    $renderEntry = $resolvedEntry
+    if (-not [string]::IsNullOrWhiteSpace($ContextOverride)) {
+        $renderEntry = $resolvedEntry.PSObject.Copy()
+        $renderEntry.ModelMeaningsZh = @($ContextOverride)
+    }
     $wordBody = $ResultState.WordBody
     if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
-    $bodyText = ConvertTo-WordCardText -Entries @($resolvedEntry) -OmitSourceLabels
+    $preservedSelectionStart = [int]$wordBody.SelectionStart
+    $preservedSelectionLength = [int]$wordBody.SelectionLength
+    $preservedSelectedText = [string]$wordBody.SelectedText
+    $preservedScroll = $null
+    if ($PreserveView -and $wordBody.IsHandleCreated) {
+        $preservedScroll = [DshCapture.NativeMethods]::GetRichTextScrollPosition(
+            $wordBody.Handle
+        )
+    }
+    $bodyText = ConvertTo-WordCardText -Entries @($renderEntry) -OmitSourceLabels
     $summaryText = '单词释义 · {0}' -f $resolvedEntry.Word
     $ResultState.WordRichText = $bodyText
-    $ResultState.WordRenderEntries = @($resolvedEntry)
+    $ResultState.WordRenderEntries = @($renderEntry)
     $ResultState.CurrentSpeechText = if (
         [string]$ResultState.SourceLanguage -eq 'ja' -and
         -not [string]::IsNullOrWhiteSpace([string]$resolvedEntry.Phonetic)
@@ -2931,24 +2976,58 @@ function Show-ResultWordLookupEntry {
     }
     $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
     $wordBody.Rtf = ConvertTo-WordCardRtf `
-        -Entries @($resolvedEntry) `
+        -Entries @($renderEntry) `
         -Scale $scale `
         -SourceLanguage ([string]$ResultState.SourceLanguage)
-    $wordBody.SelectionStart = 0
-    $wordBody.SelectionLength = 0
-    $wordBody.ScrollToCaret()
-    Set-ResultPane -ResultState $ResultState -Kind 'words'
+    if ($PreserveView) {
+        $restoredSelectionStart = if (
+            -not [string]::IsNullOrEmpty($preservedSelectedText)
+        ) {
+            ([string]$wordBody.Text).IndexOf(
+                $preservedSelectedText,
+                [System.StringComparison]::Ordinal
+            )
+        } else {
+            -1
+        }
+        if ($restoredSelectionStart -lt 0) {
+            $restoredSelectionStart = [Math]::Min(
+                $preservedSelectionStart,
+                $wordBody.TextLength
+            )
+        }
+        $wordBody.SelectionStart = $restoredSelectionStart
+        $wordBody.SelectionLength = [Math]::Min(
+            $preservedSelectionLength,
+            $wordBody.TextLength - $wordBody.SelectionStart
+        )
+    } else {
+        $wordBody.SelectionStart = 0
+        $wordBody.SelectionLength = 0
+        $wordBody.ScrollToCaret()
+        Set-ResultPane -ResultState $ResultState -Kind 'words'
+    }
     $wordBody.PerformLayout()
     $ResultState.WordPanel.PerformLayout()
     $wordBody.Update()
     Set-ResultWordTags -ResultState $ResultState -Entries @($resolvedEntry)
     Refresh-ResultWordTagPositions -ResultState $ResultState
+    if ($PreserveView -and $null -ne $preservedScroll -and
+        $wordBody.IsHandleCreated) {
+        [DshCapture.NativeMethods]::SetRichTextScrollPosition(
+            $wordBody.Handle,
+            $preservedScroll.X,
+            $preservedScroll.Y
+        )
+    }
     Queue-ResultWordTagPositionRefresh -ResultState $ResultState
-    $logMode = [regex]::Replace([string]$Mode, '-(?:cache|async|fallback)$', '')
-    Write-Log -Message (
-        'Result word lookup for {0}: mode={1}; matched=True; summary={2}; renderedChars={3}; section=words.' -f
-        $ResultState.Id, $logMode, $summaryText, $wordBody.TextLength
-    )
+    if (-not $SkipLog) {
+        $logMode = [regex]::Replace([string]$Mode, '-(?:cache|async|fallback)$', '')
+        Write-Log -Message (
+            'Result word lookup for {0}: mode={1}; matched=True; summary={2}; renderedChars={3}; section=words.' -f
+            $ResultState.Id, $logMode, $summaryText, $wordBody.TextLength
+        )
+    }
     return $wordBody
 }
 
@@ -3047,19 +3126,37 @@ function Cancel-ResultWordLookups {
         }
         $ResultState.LookupPending.Clear()
     }
+    if ($ResultState.ContainsKey('ProgressiveLookups') -and
+        $null -ne $ResultState.ProgressiveLookups) {
+        $ResultState.ProgressiveLookups.Clear()
+    }
     if ($ResultState.ContainsKey('LookupRequestTimer') -and
         $null -ne $ResultState.LookupRequestTimer) {
         $ResultState.LookupRequestTimer.Stop()
     }
 }
 
+function Get-ResultLookupEllipsisText {
+    param(
+        [hashtable]$ResultState,
+        [string]$Prefix = '正在查询语境释义'
+    )
+
+    $frame = [Math]::Max(1, [int]$ResultState.LookupEllipsisFrame)
+    return $Prefix + ('.' * $frame)
+}
+
 function Show-ResultWordLookupLoading {
     param(
         [hashtable]$ResultState,
-        [string]$Query
+        [string]$Query,
+        [string]$Prefix = '正在查询语境释义',
+        [switch]$SkipLog,
+        [switch]$PreserveView
     )
 
-    $text = '正在查询“{0}”的语境释义…' -f $Query
+    $loadingText = Get-ResultLookupEllipsisText -ResultState $ResultState -Prefix $Prefix
+    $text = '{0}{1}{2}' -f $Query, [Environment]::NewLine, $loadingText
     $wordBody = $ResultState.WordBody
     if ($null -eq $wordBody -or $wordBody.IsDisposed) { return }
     $ResultState.WordRichText = $text
@@ -3070,7 +3167,376 @@ function Show-ResultWordLookupLoading {
     }
     $wordBody.Text = $text
     Set-ResultWordTags -ResultState $ResultState -Entries @()
-    Set-ResultPane -ResultState $ResultState -Kind 'words'
+    if (-not $PreserveView) {
+        Set-ResultPane -ResultState $ResultState -Kind 'words'
+    }
+    if (-not $SkipLog) {
+        Write-Log -Message (
+            'Result word lookup pending for {0}: rendering={1}.' -f
+            $Query, $loadingText
+        )
+    }
+}
+
+function Get-ResultLookupPendingKey {
+    param([string]$LookupKey, [ValidateSet('dictionary', 'model')][string]$Kind)
+
+    return ('{0}|{1}' -f $LookupKey, $Kind)
+}
+
+function Remove-ResultLookupPendingRequest {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [ValidateSet('dictionary', 'model')][string]$Kind
+    )
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.LookupPending) {
+        return $false
+    }
+    $pendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind $Kind
+    if (-not $ResultState.LookupPending.ContainsKey($pendingKey)) {
+        return $false
+    }
+    $pending = $ResultState.LookupPending[$pendingKey]
+    $ResultState.LookupPending.Remove($pendingKey)
+    if ($null -ne $pending -and $null -ne $pending.Client) {
+        try { $pending.Client.CancelAsync() } catch {}
+        try { $pending.Client.Dispose() } catch {}
+    }
+    return $true
+}
+
+function Start-ResultDictionaryRefresh {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [string]$Query
+    )
+
+    if ($null -eq $ResultState -or [string]::IsNullOrWhiteSpace($LookupKey) -or
+        [string]::IsNullOrWhiteSpace([string]$ResultState.LookupUrl) -or
+        $ResultState.DictionaryLookupCache.ContainsKey($LookupKey)) {
+        return $false
+    }
+    $pendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind 'dictionary'
+    if ($ResultState.LookupPending.ContainsKey($pendingKey)) {
+        return $false
+    }
+    $lookupUri = $null
+    if (-not [System.Uri]::TryCreate(
+        [string]$ResultState.LookupUrl,
+        [System.UriKind]::Absolute,
+        [ref]$lookupUri
+    ) -or $lookupUri.Scheme -notin @('http', 'https')) {
+        return $false
+    }
+    $payload = [ordered]@{
+        text           = $Query
+        sourceLanguage = [string]$ResultState.SourceLanguage
+        dictionaryOnly = $true
+    } | ConvertTo-Json -Compress -Depth 4
+    $client = [System.Net.WebClient]::new()
+    $client.Encoding = $script:Utf8NoBom
+    $client.Proxy = $null
+    $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
+    $client.Headers['Accept'] = 'application/json'
+    try {
+        $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
+    } catch {
+        $client.Dispose()
+        Write-Log -Level WARN -Message (
+            'Unable to start dictionary refresh for {0}.' -f $Query
+        ) -Exception $_.Exception
+        return $false
+    }
+    $progressive = Get-ResultProgressiveLookupState `
+        -ResultState $ResultState -LookupKey $LookupKey -Query $Query
+    $progressive.DictionaryResolved = $false
+    $progressive.DictionaryFailure = ''
+    $progressive.WordViewShown = $true
+    $ResultState.LookupPending[$pendingKey] = [pscustomobject]@{
+        Key        = $pendingKey
+        LookupKey  = $LookupKey
+        Query      = $Query
+        Mode       = 'dictionary-refresh'
+        Kind       = 'dictionary'
+        Client     = $client
+        Task       = $task
+        StartedAt  = [DateTime]::UtcNow
+        Generation = [int]$ResultState.LookupGeneration
+    }
+    $ResultState.LookupRequestTimer.Start()
+    Write-Log -Message (
+        'Started dictionary refresh for cached model-only lookup {0}.' -f $Query
+    )
+    return $true
+}
+
+function Test-ResultDictionaryData {
+    param($Entry)
+
+    if ($null -eq $Entry) { return $false }
+    foreach ($propertyName in @(
+        'DictionarySource', 'DictionaryHeadword', 'DictionaryAttribution'
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace(
+            [string](Get-ObjectProperty $Entry $propertyName)
+        )) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Merge-ResultWordEntries {
+    param($ModelEntry, $DictionaryEntry)
+
+    if ($null -eq $ModelEntry) { return $DictionaryEntry }
+    if ($null -eq $DictionaryEntry) { return $ModelEntry }
+
+    $dictionaryMeanings = @(
+        Get-ResultArrayProperty $DictionaryEntry 'MeaningsZh'
+    )
+    $modelMeanings = @(
+        Get-ResultArrayProperty $ModelEntry 'ModelMeaningsZh'
+    )
+    $dictionaryPhonetic = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'Phonetic'
+    ) -MaximumLength 300
+    $modelPhonetic = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $ModelEntry 'Phonetic'
+    ) -MaximumLength 300
+    $dictionaryPartOfSpeech = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'PartOfSpeech'
+    ) -MaximumLength 200
+    $modelPartOfSpeech = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $ModelEntry 'PartOfSpeech'
+    ) -MaximumLength 200
+    $dictionaryDefinition = Limit-DisplayText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DefinitionEn'
+    ) -MaximumLength 2000
+    $modelDefinition = Limit-DisplayText -Value (
+        Get-ObjectProperty $ModelEntry 'DefinitionEn'
+    ) -MaximumLength 2000
+    $dictionarySource = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionarySource'
+    ) -MaximumLength 2000
+    $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionaryAttribution'
+    ) -MaximumLength 2000
+    $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionaryHeadword'
+    ) -MaximumLength 300
+    $dictionaryReading = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionaryReading'
+    ) -MaximumLength 300
+
+    return [pscustomobject]@{
+        Word                 = [string]$ModelEntry.Word
+        Phonetic             = if ([string]::IsNullOrWhiteSpace($dictionaryPhonetic)) {
+            $modelPhonetic
+        } else {
+            $dictionaryPhonetic
+        }
+        PartOfSpeech         = if ([string]::IsNullOrWhiteSpace($dictionaryPartOfSpeech)) {
+            $modelPartOfSpeech
+        } else {
+            $dictionaryPartOfSpeech
+        }
+        MeaningsZh           = @($dictionaryMeanings)
+        ModelMeaningsZh      = @($modelMeanings)
+        DefinitionEn         = if ([string]::IsNullOrWhiteSpace($dictionaryDefinition)) {
+            $modelDefinition
+        } else {
+            $dictionaryDefinition
+        }
+        DictionarySource     = $dictionarySource
+        DictionaryAttribution = $dictionaryAttribution
+        DictionaryHeadword   = $dictionaryHeadword
+        DictionaryReading    = $dictionaryReading
+        LookupKey            = [string]$ModelEntry.LookupKey
+    }
+}
+
+function Get-ResultProgressiveLookupState {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [string]$Query
+    )
+
+    if (-not $ResultState.ProgressiveLookups.ContainsKey($LookupKey)) {
+        $dictionaryResolved = $ResultState.DictionaryLookupCache.ContainsKey($LookupKey)
+        $dictionaryEntry = if ($dictionaryResolved) {
+            $ResultState.DictionaryLookupCache[$LookupKey]
+        } else {
+            $null
+        }
+        $ResultState.ProgressiveLookups[$LookupKey] = [pscustomobject]@{
+            LookupKey           = $LookupKey
+            Query               = $Query
+            DictionaryResolved  = $dictionaryResolved
+            DictionaryEntry     = $dictionaryEntry
+            DictionaryFailure   = ''
+            ModelFailure        = ''
+            WordViewShown       = $false
+            DictionaryRendered  = $false
+        }
+    }
+    return $ResultState.ProgressiveLookups[$LookupKey]
+}
+
+function Update-ResultProgressiveLoadingText {
+    param(
+        [hashtable]$ResultState,
+        [string]$Prefix = '正在查询语境释义'
+    )
+
+    $wordBody = $ResultState.WordBody
+    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $false }
+    $loadingText = Get-ResultLookupEllipsisText -ResultState $ResultState -Prefix $Prefix
+    $match = [regex]::Match(
+        [string]$wordBody.Text,
+        ([regex]::Escape($Prefix) + '\.*')
+    )
+    if (-not $match.Success) { return $false }
+    $selectionStart = [int]$wordBody.SelectionStart
+    $selectionLength = [int]$wordBody.SelectionLength
+    $selectedText = [string]$wordBody.SelectedText
+    $scroll = if ($wordBody.IsHandleCreated) {
+        [DshCapture.NativeMethods]::GetRichTextScrollPosition($wordBody.Handle)
+    } else {
+        $null
+    }
+    $wordBody.Select($match.Index, $match.Length)
+    $wordBody.SelectedText = $loadingText
+    $restoredStart = if (-not [string]::IsNullOrEmpty($selectedText)) {
+        ([string]$wordBody.Text).IndexOf(
+            $selectedText,
+            [System.StringComparison]::Ordinal
+        )
+    } else {
+        -1
+    }
+    if ($restoredStart -lt 0) {
+        $restoredStart = [Math]::Min($selectionStart, $wordBody.TextLength)
+    }
+    $wordBody.SelectionStart = $restoredStart
+    $wordBody.SelectionLength = [Math]::Min(
+        $selectionLength,
+        $wordBody.TextLength - $wordBody.SelectionStart
+    )
+    if ($null -ne $scroll -and $wordBody.IsHandleCreated) {
+        [DshCapture.NativeMethods]::SetRichTextScrollPosition(
+            $wordBody.Handle,
+            $scroll.X,
+            $scroll.Y
+        )
+    }
+    return $true
+}
+
+function Update-ResultProgressiveWordLookup {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [switch]$AnimateOnly
+    )
+
+    if ($null -eq $ResultState -or [string]$ResultState.ActiveLookupKey -ne $LookupKey -or
+        -not $ResultState.ProgressiveLookups.ContainsKey($LookupKey)) {
+        return
+    }
+    if ($ResultState.LookupCache.ContainsKey($LookupKey)) { return }
+    $progressive = $ResultState.ProgressiveLookups[$LookupKey]
+    $modelPendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind 'model'
+    $dictionaryPendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind 'dictionary'
+    $modelPending = $ResultState.LookupPending.ContainsKey($modelPendingKey)
+    $dictionaryPending = $ResultState.LookupPending.ContainsKey($dictionaryPendingKey)
+
+    if ($null -ne $progressive.DictionaryEntry) {
+        if ($AnimateOnly -and $progressive.WordViewShown -and
+            $progressive.DictionaryRendered -and $modelPending -and
+            (Update-ResultProgressiveLoadingText -ResultState $ResultState)) {
+            return
+        }
+        $contextText = if ($modelPending) {
+            Get-ResultLookupEllipsisText -ResultState $ResultState
+        } elseif (-not [string]::IsNullOrWhiteSpace([string]$progressive.ModelFailure)) {
+            '语境释义加载失败：' + [string]$progressive.ModelFailure
+        } else {
+            '语境释义暂不可用。'
+        }
+        [void](Show-ResultWordLookupEntry `
+            -ResultState $ResultState `
+            -Entry $progressive.DictionaryEntry `
+            -Query $progressive.Query `
+            -Mode 'dictionary-progressive' `
+            -ContextOverride $contextText `
+            -SkipLog `
+            -PreserveView:([bool]$progressive.WordViewShown -or
+                [string]$ResultState.ActivePane -ne 'words'))
+        $progressive.WordViewShown = $true
+        $progressive.DictionaryRendered = $true
+        return
+    }
+
+    if ($modelPending -or $dictionaryPending) {
+        $prefix = if ($modelPending) {
+            '正在查询语境释义'
+        } else {
+            '正在读取词典'
+        }
+        Show-ResultWordLookupLoading `
+            -ResultState $ResultState `
+            -Query $progressive.Query `
+            -Prefix $prefix `
+            -SkipLog `
+            -PreserveView:$([bool]$progressive.WordViewShown)
+        $progressive.WordViewShown = $true
+        return
+    }
+
+    $failureText = if (-not [string]::IsNullOrWhiteSpace([string]$progressive.ModelFailure)) {
+        '语境释义加载失败：' + [string]$progressive.ModelFailure
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$progressive.DictionaryFailure)) {
+        '词典查询失败：' + [string]$progressive.DictionaryFailure
+    } else {
+        ('未找到“{0}”的词典释义或语境释义。' -f $progressive.Query)
+    }
+    [void](Show-ResultWordLookupNotice `
+        -ResultState $ResultState `
+        -Query $progressive.Query `
+        -BodyText $failureText `
+        -SummaryText '单词释义 · 查询失败' `
+        -EnableSpeech $true `
+        -PreserveView:([bool]$progressive.WordViewShown -or
+            [string]$ResultState.ActivePane -ne 'words'))
+    $progressive.WordViewShown = $true
+}
+
+function Update-ResultLookupAnimation {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or [string]::IsNullOrWhiteSpace(
+        [string]$ResultState.ActiveLookupKey
+    ) -or [string]$ResultState.ActivePane -ne 'words') {
+        return
+    }
+    $lookupKey = [string]$ResultState.ActiveLookupKey
+    $modelPendingKey = Get-ResultLookupPendingKey -LookupKey $lookupKey -Kind 'model'
+    if (-not $ResultState.LookupPending.ContainsKey($modelPendingKey) -or
+        $ResultState.LookupCache.ContainsKey($lookupKey)) {
+        return
+    }
+    if (([DateTime]::UtcNow - [DateTime]$ResultState.LookupAnimationAt).TotalMilliseconds -lt 260) {
+        return
+    }
+    $ResultState.LookupEllipsisFrame = ([int]$ResultState.LookupEllipsisFrame % 3) + 1
+    $ResultState.LookupAnimationAt = [DateTime]::UtcNow
+    Update-ResultProgressiveWordLookup `
+        -ResultState $ResultState -LookupKey $lookupKey -AnimateOnly
 }
 
 function Complete-ResultLocalWordLookup {
@@ -3124,8 +3590,13 @@ function Start-ResultWordLookup {
                 -SummaryText '单词释义 · 未找到' `
                 -EnableSpeech $true
         }
-        return Show-ResultWordLookupEntry `
+        $shown = Show-ResultWordLookupEntry `
             -ResultState $ResultState -Entry $cachedEntry -Query $queryText -Mode ($Mode + '-cache')
+        if (-not (Test-ResultDictionaryData -Entry $cachedEntry)) {
+            [void](Start-ResultDictionaryRefresh `
+                -ResultState $ResultState -LookupKey $lookupKey -Query $queryText)
+        }
+        return $shown
     }
 
     if ([string]::IsNullOrWhiteSpace([string]$ResultState.LookupUrl)) {
@@ -3133,8 +3604,15 @@ function Start-ResultWordLookup {
             -ResultState $ResultState -Query $queryText -Mode $Mode
     }
 
-    if ($ResultState.LookupPending.ContainsKey($lookupKey)) {
-        Show-ResultWordLookupLoading -ResultState $ResultState -Query $queryText
+    $dictionaryPendingKey = Get-ResultLookupPendingKey -LookupKey $lookupKey -Kind 'dictionary'
+    $modelPendingKey = Get-ResultLookupPendingKey -LookupKey $lookupKey -Kind 'model'
+    $progressive = Get-ResultProgressiveLookupState `
+        -ResultState $ResultState -LookupKey $lookupKey -Query $queryText
+    if ($ResultState.LookupPending.ContainsKey($dictionaryPendingKey) -or
+        $ResultState.LookupPending.ContainsKey($modelPendingKey)) {
+        Update-ResultProgressiveWordLookup `
+            -ResultState $ResultState -LookupKey $lookupKey
+        $ResultState.LookupRequestTimer.Start()
         return $null
     }
 
@@ -3151,42 +3629,87 @@ function Start-ResultWordLookup {
             -ResultState $ResultState -Query $queryText -Mode $Mode
     }
 
-    $payload = [ordered]@{
+    $basePayload = [ordered]@{
         text           = $queryText
         context        = Limit-DisplayText -Value $ResultState.OriginalBody.Text -MaximumLength 200000
         sourceLanguage = [string]$ResultState.SourceLanguage
         provider       = [string]$ResultState.SelectedAnalysisProvider
         model          = [string]$ResultState.SelectedAnalysisModel
-    } | ConvertTo-Json -Compress -Depth 4
-    $client = [System.Net.WebClient]::new()
-    $client.Encoding = $script:Utf8NoBom
-    $client.Proxy = $null
-    $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
-    $client.Headers['Accept'] = 'application/json'
-    try {
-        $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
-    } catch {
-        $client.Dispose()
-        Write-Log -Level WARN -Message (
-            'Unable to start on-demand word lookup for {0}.' -f $queryText
-        ) -Exception $_.Exception
-        return Complete-ResultLocalWordLookup `
-            -ResultState $ResultState -Query $queryText -Mode $Mode
     }
-    $ResultState.LookupPending[$lookupKey] = [pscustomobject]@{
-        Key        = $lookupKey
-        Query      = $queryText
-        Mode       = $Mode
-        Client     = $client
-        Task       = $task
-        StartedAt  = [DateTime]::UtcNow
-        Generation = [int]$ResultState.LookupGeneration
+    $requestDefinitions = New-Object System.Collections.Generic.List[object]
+    if (-not $ResultState.DictionaryLookupCache.ContainsKey($lookupKey)) {
+        [void]$requestDefinitions.Add([pscustomobject]@{
+            Kind = 'dictionary'
+            PendingKey = $dictionaryPendingKey
+        })
     }
-    Show-ResultWordLookupLoading -ResultState $ResultState -Query $queryText
-    $ResultState.LookupRequestTimer.Start()
+    [void]$requestDefinitions.Add([pscustomobject]@{
+        Kind = 'model'
+        PendingKey = $modelPendingKey
+    })
+    $progressive.ModelFailure = ''
+    $startedCount = 0
+    foreach ($requestDefinition in $requestDefinitions) {
+        if ($requestDefinition.Kind -eq 'dictionary') {
+            $payloadObject = [ordered]@{
+                text           = $queryText
+                sourceLanguage = [string]$ResultState.SourceLanguage
+                dictionaryOnly = $true
+            }
+        } else {
+            $payloadObject = [ordered]@{}
+            foreach ($entry in $basePayload.GetEnumerator()) {
+                $payloadObject[$entry.Key] = $entry.Value
+            }
+        }
+        $payload = $payloadObject | ConvertTo-Json -Compress -Depth 4
+        $client = [System.Net.WebClient]::new()
+        $client.Encoding = $script:Utf8NoBom
+        $client.Proxy = $null
+        $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
+        $client.Headers['Accept'] = 'application/json'
+        try {
+            $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
+        } catch {
+            $client.Dispose()
+            $startupFailure = ConvertTo-SafeSingleLineText `
+                -Value $_.Exception.Message -MaximumLength 1000
+            if ($requestDefinition.Kind -eq 'dictionary') {
+                $progressive.DictionaryResolved = $true
+                $progressive.DictionaryFailure = $startupFailure
+            } else {
+                $progressive.ModelFailure = $startupFailure
+            }
+            Write-Log -Level WARN -Message (
+                'Unable to start {0} word lookup for {1}.' -f
+                $requestDefinition.Kind, $queryText
+            ) -Exception $_.Exception
+            continue
+        }
+        $ResultState.LookupPending[$requestDefinition.PendingKey] = [pscustomobject]@{
+            Key        = $requestDefinition.PendingKey
+            LookupKey  = $lookupKey
+            Query      = $queryText
+            Mode       = $Mode
+            Kind       = [string]$requestDefinition.Kind
+            Client     = $client
+            Task       = $task
+            StartedAt  = [DateTime]::UtcNow
+            Generation = [int]$ResultState.LookupGeneration
+        }
+        $startedCount++
+    }
+
+    $ResultState.LookupEllipsisFrame = 1
+    $ResultState.LookupAnimationAt = [DateTime]::UtcNow
+    Update-ResultProgressiveWordLookup -ResultState $ResultState -LookupKey $lookupKey
+    if ($ResultState.LookupPending.Count -gt 0) {
+        $ResultState.LookupRequestTimer.Start()
+    }
     Write-Log -Message (
-        'Started on-demand word lookup for {0}: mode={1}; provider={2}; model={3}.' -f
-        $queryText, $Mode, $ResultState.SelectedAnalysisProvider, $ResultState.SelectedAnalysisModel
+        'Started progressive on-demand word lookup for {0}: mode={1}; requests={2}; provider={3}; model={4}.' -f
+        $queryText, $Mode, $startedCount,
+        $ResultState.SelectedAnalysisProvider, $ResultState.SelectedAnalysisModel
     )
     return $null
 }
@@ -3198,12 +3721,12 @@ function Complete-ResultWordLookupRequests {
     )
 
     if ($null -eq $ResultState -or $null -eq $ResultState.LookupPending) { return }
-    foreach ($lookupKey in @($ResultState.LookupPending.Keys)) {
-        if (-not $ResultState.LookupPending.ContainsKey($lookupKey)) { continue }
-        $pending = $ResultState.LookupPending[$lookupKey]
+    foreach ($pendingKey in @($ResultState.LookupPending.Keys)) {
+        if (-not $ResultState.LookupPending.ContainsKey($pendingKey)) { continue }
+        $pending = $ResultState.LookupPending[$pendingKey]
         if ($null -eq $pending) { continue }
         if ([int]$pending.Generation -ne [int]$ResultState.LookupGeneration) {
-            $ResultState.LookupPending.Remove($lookupKey)
+            $ResultState.LookupPending.Remove($pendingKey)
             if ($null -ne $pending.Client) {
                 try { $pending.Client.Dispose() } catch {}
             }
@@ -3247,8 +3770,11 @@ function Complete-ResultWordLookupRequests {
             $responseText = [string]$failureDetails.Body
         }
 
-        $ResultState.LookupPending.Remove($lookupKey)
+        $ResultState.LookupPending.Remove($pendingKey)
         try { $pending.Client.Dispose() } catch {}
+        $lookupKey = [string]$pending.LookupKey
+        $progressive = Get-ResultProgressiveLookupState `
+            -ResultState $ResultState -LookupKey $lookupKey -Query $pending.Query
 
         $entry = $null
         $responseHadWords = $false
@@ -3299,24 +3825,97 @@ function Complete-ResultWordLookupRequests {
                 }
             }
         } elseif ($null -eq $failure) {
-            $failure = [InvalidDataException]::new('Word lookup returned an empty response.')
+            $failure = [System.IO.InvalidDataException]::new(
+                'Word lookup returned an empty response.'
+            )
             if ([string]::IsNullOrWhiteSpace($failureMessage)) {
                 $failureMessage = '单词查询请求失败。'
             }
         }
         if (-not $successfulResponse -and $null -eq $failure) {
-            $failure = [InvalidDataException]::new($failureMessage)
+            $failure = [System.IO.InvalidDataException]::new($failureMessage)
+        }
+
+        if ([string]$pending.Kind -eq 'dictionary') {
+            if ($successfulResponse) {
+                $ResultState.DictionaryLookupCache[$lookupKey] = $entry
+                $progressive.DictionaryResolved = $true
+                $progressive.DictionaryEntry = $entry
+                $progressive.DictionaryFailure = ''
+                if ($null -ne $entry) {
+                    $ResultState.WordLookup[$entry.LookupKey] = $entry
+                }
+            } else {
+                $progressive.DictionaryResolved = $true
+                $progressive.DictionaryFailure = $failureMessage
+            }
+            if ($null -ne $entry -and $ResultState.LookupCache.ContainsKey($lookupKey)) {
+                $finalEntry = $ResultState.LookupCache[$lookupKey]
+                $mergedEntry = $entry
+                $contextOverride = ''
+                if ($null -eq $finalEntry) {
+                    $contextOverride = '模型未返回语境释义。'
+                } elseif (-not (Test-ResultDictionaryData -Entry $finalEntry)) {
+                    $mergedEntry = Merge-ResultWordEntries `
+                        -ModelEntry $finalEntry -DictionaryEntry $entry
+                } elseif (Test-ResultDictionaryData -Entry $finalEntry) {
+                    $mergedEntry = $finalEntry
+                }
+                $ResultState.LookupCache[$lookupKey] = $mergedEntry
+                $ResultState.WordLookup[$mergedEntry.LookupKey] = $mergedEntry
+                if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                    [void](Show-ResultWordLookupEntry `
+                        -ResultState $ResultState `
+                        -Entry $mergedEntry `
+                        -Query $pending.Query `
+                        -Mode 'dictionary-merged' `
+                        -ContextOverride $contextOverride `
+                        -PreserveView:([bool]$progressive.WordViewShown -or
+                            [string]$ResultState.ActivePane -ne 'words'))
+                    $progressive.WordViewShown = $true
+                }
+                Write-Log -Message (
+                    'Merged late dictionary data into completed model lookup for {0}.' -f
+                    $pending.Query
+                )
+            } elseif ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                Update-ResultProgressiveWordLookup `
+                    -ResultState $ResultState -LookupKey $lookupKey
+            }
+            Write-Log -Message (
+                'Dictionary-only lookup completed for {0}: success={1}; hit={2}; state={3}; error={4}.' -f
+                $pending.Query, $successfulResponse, ($null -ne $entry),
+                $responseState, $failureMessage
+            )
+            continue
         }
 
         if ($null -ne $entry) {
             $ResultState.LookupCache[$lookupKey] = $entry
             $ResultState.WordLookup[$entry.LookupKey] = $entry
+            if (Test-ResultDictionaryData -Entry $entry) {
+                $ResultState.DictionaryLookupCache[$lookupKey] = $entry
+                $progressive.DictionaryEntry = $entry
+                $progressive.DictionaryResolved = $true
+                if (Remove-ResultLookupPendingRequest `
+                    -ResultState $ResultState `
+                    -LookupKey $lookupKey `
+                    -Kind dictionary) {
+                    Write-Log -Message (
+                        'Canceled redundant dictionary-only lookup for {0}; model result already contains dictionary data.' -f
+                        $pending.Query
+                    )
+                }
+            }
             if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
                 [void](Show-ResultWordLookupEntry `
                     -ResultState $ResultState `
                     -Entry $entry `
                     -Query $pending.Query `
-                    -Mode ($pending.Mode + '-async'))
+                    -Mode ($pending.Mode + '-async') `
+                    -PreserveView:([bool]$progressive.WordViewShown -or
+                        [string]$ResultState.ActivePane -ne 'words'))
+                $progressive.WordViewShown = $true
             }
             Write-Log -Message (
                 'On-demand word lookup succeeded for {0}: state={1}; words={2}; modelMeaning={3}.' -f
@@ -3329,50 +3928,65 @@ function Complete-ResultWordLookupRequests {
         if ($successfulResponse) {
             # A valid resolved/miss response is safe to cache. Transport and
             # server errors intentionally remain retryable.
-            $ResultState.LookupCache[$lookupKey] = $null
-            if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
-                $missText = if ($responseHadWords) {
-                    '词典和模型都没有返回可显示的释义。'
-                } else {
-                    ('未找到“{0}”的语境释义。可换个词语或缩短选区。' -f $pending.Query)
+            if ($null -ne $progressive.DictionaryEntry) {
+                $dictionaryEntry = $progressive.DictionaryEntry
+                $ResultState.LookupCache[$lookupKey] = $dictionaryEntry
+                if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                    [void](Show-ResultWordLookupEntry `
+                        -ResultState $ResultState `
+                        -Entry $dictionaryEntry `
+                        -Query $pending.Query `
+                        -Mode 'dictionary-final' `
+                        -ContextOverride '模型未返回语境释义。' `
+                        -PreserveView:([bool]$progressive.WordViewShown -or
+                            [string]$ResultState.ActivePane -ne 'words'))
+                    $progressive.WordViewShown = $true
                 }
-                [void](Show-ResultWordLookupNotice `
-                    -ResultState $ResultState `
-                    -Query $pending.Query `
-                    -BodyText $missText `
-                    -SummaryText '单词释义 · 未找到' `
-                    -EnableSpeech $true)
+            } else {
+                $ResultState.LookupCache[$lookupKey] = $null
+                if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                    $missText = if ($responseHadWords) {
+                        '词典和模型都没有返回可显示的释义。'
+                    } else {
+                        ('未找到“{0}”的词典释义或语境释义。' -f $pending.Query)
+                    }
+                    [void](Show-ResultWordLookupNotice `
+                        -ResultState $ResultState `
+                        -Query $pending.Query `
+                        -BodyText $missText `
+                        -SummaryText '单词释义 · 未找到' `
+                        -EnableSpeech $true)
+                }
             }
             Write-Log -Message (
-                'On-demand word lookup resolved without a displayable word for {0}: state={1}.' -f
-                $pending.Query, $responseState
+                'On-demand model lookup resolved without a combined word for {0}: state={1}; dictionary={2}.' -f
+                $pending.Query, $responseState, ($null -ne $progressive.DictionaryEntry)
             )
             continue
         }
 
         if ($null -ne $failure) {
             Write-Log -Level WARN -Message (
-                'On-demand word lookup failed for {0}; status={1}; serverMessage={2}.' -f
-                $pending.Query,
+                'On-demand {0} lookup failed for {1}; status={2}; serverMessage={3}.' -f
+                $pending.Kind, $pending.Query,
                 $(if ($null -ne $failureDetails) { $failureDetails.StatusCode } else { 0 }),
                 $failureMessage
             ) -Exception $failure
         }
-        if ([string]$ResultState.ActiveLookupKey -ne $lookupKey) { continue }
         $failureLabel = if ($failure -is [TimeoutException]) {
             '按需查询超时，请稍后重试。'
         } elseif (-not [string]::IsNullOrWhiteSpace($failureMessage)) {
-            '词义查询失败：' + $failureMessage
+            $failureMessage
         } else {
             ('未找到“{0}”的语境释义。可换个词语或缩短选区。' -f $pending.Query)
         }
-        [void](Show-ResultWordLookupNotice `
-            -ResultState $ResultState `
-            -Query $pending.Query `
-            -BodyText $failureLabel `
-            -SummaryText '单词释义 · 查询失败' `
-            -EnableSpeech $true)
+        $progressive.ModelFailure = $failureLabel
+        if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+            Update-ResultProgressiveWordLookup `
+                -ResultState $ResultState -LookupKey $lookupKey
+        }
     }
+    Update-ResultLookupAnimation -ResultState $ResultState
     if ($ResultState.LookupPending.Count -eq 0 -and
         $null -ne $ResultState.LookupRequestTimer) {
         $ResultState.LookupRequestTimer.Stop()
@@ -3596,12 +4210,9 @@ function Restore-ResultMinimizedWindow {
         $ResultState.ContentHost.Visible = $true
         if ($ResultState.MinimizedBounds.Width -gt 0 -and
             $ResultState.MinimizedBounds.Height -gt 0) {
-            $restoredBounds = $ResultState.MinimizedBounds
-            if ($ResultState.MinimizedState -ne
-                [System.Windows.Forms.FormWindowState]::Maximized) {
-                $restoredBounds.Location = $form.Location
-            }
-            $form.Bounds = $restoredBounds
+            # Keep the icon movable, but restore the full window to the exact
+            # bounds it had before minimization.
+            $form.Bounds = $ResultState.MinimizedBounds
         }
         $form.MinimumSize = $ResultState.MinimizedMinimumSize
         $form.MaximumSize = $ResultState.MinimizedMaximumSize
@@ -4945,8 +5556,12 @@ function Show-ResultBubble {
         ModelMenu          = $null
         LookupUrl          = ''
         LookupCache        = @{}
+        DictionaryLookupCache = @{}
+        ProgressiveLookups = @{}
         LookupPending      = @{}
         LookupGeneration   = 0
+        LookupEllipsisFrame = 1
+        LookupAnimationAt  = [DateTime]::UtcNow
         ActiveLookupKey    = ''
         ResultRevision     = $null
         Copy               = $copyButton
@@ -5118,6 +5733,29 @@ function Show-ResultBubble {
         }
         if (-not [string]::IsNullOrWhiteSpace($hovered) -and
             $hovered -ne $state.LastHoverWord) {
+            if (-not $state.HoverLookupEnabled) {
+                $state.LastHoverWord = ''
+                return
+            }
+            $clientPoint = $originalBody.PointToClient(
+                [System.Windows.Forms.Cursor]::Position
+            )
+            if (-not $originalBody.ClientRectangle.Contains($clientPoint) -or
+                -not [string]::IsNullOrWhiteSpace([string]$originalBody.SelectedText)) {
+                $state.LastHoverWord = ''
+                return
+            }
+            $characterIndex = $originalBody.GetCharIndexFromPosition($clientPoint)
+            $currentHoveredWord = Get-WordAtCharacterIndex `
+                -TextBox $originalBody `
+                -CharacterIndex $characterIndex `
+                -KnownWords @($state.WordEntries) `
+                -Segments @($state.LookupSegments) `
+                -Language ([string]$state.SourceLanguage)
+            if ($currentHoveredWord -ne $hovered) {
+                $state.LastHoverWord = ''
+                return
+            }
             $state.LastHoverWord = $hovered
             [void](Start-ResultWordLookup `
                 -ResultState $state -Query $hovered -Mode 'hover')
@@ -5326,6 +5964,13 @@ function Show-ResultBubble {
             [System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None -or
             -not [string]::IsNullOrWhiteSpace([string]$sender.SelectedText)) { return }
         $clientPoint = $sender.PointToClient([System.Windows.Forms.Cursor]::Position)
+        if (-not $sender.ClientRectangle.Contains($clientPoint)) {
+            $state.PendingHoverWord = ''
+            $state.PendingSelectionText = ''
+            $state.LastHoverWord = ''
+            $state.LookupTimer.Stop()
+            return
+        }
         $characterIndex = $sender.GetCharIndexFromPosition($clientPoint)
         $hoveredWord = Get-WordAtCharacterIndex -TextBox $sender `
             -CharacterIndex $characterIndex `
@@ -5805,6 +6450,8 @@ function Update-ResultModelSelector {
 
                 Cancel-ResultWordLookups -ResultState $modelState
                 $modelState.LookupCache = @{}
+                $modelState.DictionaryLookupCache = @{}
+                $modelState.ProgressiveLookups = @{}
                 if ($selectedKind -eq 'ocr') {
                     $modelState.SelectedOcrProvider = [string]$choice.Provider
                     $modelState.SelectedOcrModel = [string]$choice.Model
@@ -5894,6 +6541,8 @@ function Update-ResultBubble {
     if ([string]$state.ResultRevision -ne $revisionIdentity) {
         Cancel-ResultWordLookups -ResultState $state
         $state.LookupCache = @{}
+        $state.DictionaryLookupCache = @{}
+        $state.ProgressiveLookups = @{}
         $state.ResultRevision = $revisionIdentity
     }
     $ok = Get-ObjectProperty -InputObject $Result -Name 'ok'
@@ -5942,6 +6591,8 @@ function Update-ResultBubble {
         $state.SourceLanguage = [string]$view.SourceLanguage
         $state.LookupUrl = [string]$view.LookupUrl
         $state.LookupCache = @{}
+        $state.DictionaryLookupCache = @{}
+        $state.ProgressiveLookups = @{}
         $state.ActiveLookupKey = ''
         $state.CurrentSpeechText = ''
         if ($null -ne $state.SpeakButton) {
@@ -6144,6 +6795,8 @@ function Update-ResultBubble {
         $state.WordRenderEntries = @()
         $state.LookupUrl = ''
         $state.LookupCache = @{}
+        $state.DictionaryLookupCache = @{}
+        $state.ProgressiveLookups = @{}
         $state.ActiveLookupKey = ''
         $state.WordBody.Text = '没有可用的单词释义。'
         $state.MeaningBody.Text = '没有可用的意思拆解。'
@@ -6520,6 +7173,31 @@ namespace DshCapture
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(
+            IntPtr window,
+            int message,
+            IntPtr wParam,
+            ref NativeScreenPoint point
+        );
+
+        public static Point GetRichTextScrollPosition(IntPtr window)
+        {
+            const int EM_GETSCROLLPOS = 0x04DD;
+            NativeScreenPoint point = new NativeScreenPoint();
+            SendMessage(window, EM_GETSCROLLPOS, IntPtr.Zero, ref point);
+            return new Point(point.X, point.Y);
+        }
+
+        public static void SetRichTextScrollPosition(IntPtr window, int x, int y)
+        {
+            const int EM_SETSCROLLPOS = 0x04DE;
+            NativeScreenPoint point = new NativeScreenPoint();
+            point.X = x;
+            point.Y = y;
+            SendMessage(window, EM_SETSCROLLPOS, IntPtr.Zero, ref point);
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RegisterHotKey(IntPtr window, int id, int modifiers, int virtualKey);

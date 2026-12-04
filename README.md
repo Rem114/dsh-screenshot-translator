@@ -20,13 +20,13 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 - Built-in ECDICT English-to-Chinese dictionary, imported into SQLite on first use.
 - Japanese dictionary-form lookup and script-based language fallback.
 - Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.
-- Initial captures produce translation and the meaning breakdown without preloading word definitions. Hovering or selecting a word performs an on-demand lookup and shows the analysis model's context-specific meaning first. A local dictionary entry follows when available, and the model meaning is still shown when no dictionary matches.
+- Initial captures produce translation and the meaning breakdown without preloading word definitions. Hovering or selecting a word starts local and model lookups in parallel. Dictionary results appear immediately while the context meaning shows an animated ellipsis, then the model meaning replaces the placeholder. Dictionary content remains visible if the model lookup fails.
 - A speech button that uses an installed offline Windows voice and prefers the dictionary reading for the current word.
 - Recent translations open in a compact right-side drawer with the list and full result scrolling inside it.
 - Model changes in settings save immediately for the next capture.
 - Separate OCR and analysis model buttons in the result footer. Switching OCR immediately runs OCR again on the current capture; switching analysis immediately regenerates its translation and meaning breakdown from the recognized text.
 - Hover lookup and selection lookup controls that can work together.
-- Result font scaling from 80% to 160%, with the settings gear and standard minimize, maximize or restore, and close controls aligned at matching sizes in the upper-right. Minimizing leaves a draggable circular Google Translate icon centered on the minimize button you just clicked; click it to restore the result or right-click for restore and close actions. Dragging a maximized window's title restores it under the pointer.
+- Result font scaling from 80% to 160%, with the settings gear and standard minimize, maximize or restore, and close controls aligned at matching sizes in the upper-right. Minimizing leaves a draggable circular Google Translate icon centered on the minimize button you just clicked; clicking it restores the full window at its exact pre-minimize position and size, while right-click exposes restore and close actions. Dragging a maximized window's title restores it under the pointer.
 - Rounded iOS-style controls, resizable result window, hidden system scrollbars, and wheel or keyboard scrolling.
 - Editable personal prompt rules while preserving the fixed JSON schema and screenshot prompt-injection guard.
 - Recent translation history stored as text without retaining screenshots.

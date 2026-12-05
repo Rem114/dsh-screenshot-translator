@@ -20,6 +20,7 @@ State files:
   capture-request.json   {"id":"request-id"} (optional host-initiated capture)
   helper-control.json    {"action":"exit"} or {"action":"hotkey","hotkey":"..."}
   helper-exit            Empty sentinel file (also accepts "exit" and "exit.control")
+  result-window-state.json  Last user-selected result width and height in DIP
   <id>.request.json      Metadata written after a successful selection
   result-<id>.json       Written by the host after analysis
 #>
@@ -52,6 +53,7 @@ $script:LogPath = Join-Path $script:StateDir 'helper.log'
 $script:ConfigPath = Join-Path $script:StateDir 'helper-config.json'
 $script:ControlPath = Join-Path $script:StateDir 'helper-control.json'
 $script:CaptureRequestPath = Join-Path $script:StateDir 'capture-request.json'
+$script:ResultWindowStatePath = Join-Path $script:StateDir 'result-window-state.json'
 
 $script:ShuttingDown = $false
 $script:ExitEmitted = $false
@@ -133,6 +135,19 @@ function Get-ObjectProperty {
         return $null
     }
     return $property.Value
+}
+
+function Get-ObjectPropertyAny {
+    param(
+        $InputObject,
+        [string[]]$Names
+    )
+
+    foreach ($name in @($Names)) {
+        $value = Get-ObjectProperty -InputObject $InputObject -Name $name
+        if ($null -ne $value) { return $value }
+    }
+    return $null
 }
 
 function Get-FileSignature {
@@ -319,6 +334,36 @@ function ConvertTo-ResultModelOptions {
     return $options.ToArray()
 }
 
+function Get-ResultPropertyPath {
+    param(
+        $InputObject,
+        [string]$Path
+    )
+
+    $current = $InputObject
+    foreach ($segment in @($Path -split '\.')) {
+        $current = Get-ObjectProperty -InputObject $current -Name $segment
+        if ($null -eq $current) { return $null }
+    }
+    return $current
+}
+
+function Get-ResultModelSelectionValue {
+    param(
+        $InputObject,
+        [string[]]$Names = @()
+    )
+
+    foreach ($name in @($Names)) {
+        $value = Get-ResultPropertyPath -InputObject $InputObject -Path $name
+        $text = ConvertTo-SafeSingleLineText -Value $value -MaximumLength 300
+        if (-not [string]::IsNullOrWhiteSpace($text)) {
+            return $text
+        }
+    }
+    return ''
+}
+
 function Get-FirstDisplayText {
     param([object[]]$Values)
 
@@ -361,6 +406,18 @@ function Get-CardPalette {
             Success      = [System.Drawing.Color]::FromArgb(74, 222, 128)
             Warning      = [System.Drawing.Color]::FromArgb(251, 191, 36)
             Error        = [System.Drawing.Color]::FromArgb(248, 113, 113)
+            DictionaryHeadword   = [System.Drawing.Color]::FromArgb(212, 212, 212)
+            DictionaryReading    = [System.Drawing.Color]::FromArgb(196, 196, 196)
+            DictionaryChinese    = [System.Drawing.Color]::FromArgb(212, 212, 212)
+            DictionaryExample    = [System.Drawing.Color]::FromArgb(212, 212, 212)
+            DictionarySection    = [System.Drawing.Color]::FromArgb(139, 199, 245)
+            DictionaryPattern    = [System.Drawing.Color]::FromArgb(69, 169, 164)
+            DictionaryJapaneseExample = [System.Drawing.Color]::FromArgb(134, 239, 172)
+            DictionaryJapaneseTranslation = [System.Drawing.Color]::FromArgb(147, 197, 253)
+            DictionaryPosFill    = [System.Drawing.Color]::FromArgb(86, 86, 86)
+            DictionaryPosText    = [System.Drawing.Color]::FromArgb(241, 241, 241)
+            DictionarySourceFill = [System.Drawing.Color]::FromArgb(144, 87, 173)
+            DictionarySourceText = [System.Drawing.Color]::FromArgb(241, 241, 241)
         }
     }
     return @{
@@ -379,6 +436,18 @@ function Get-CardPalette {
         Success      = [System.Drawing.Color]::FromArgb(21, 128, 61)
         Warning      = [System.Drawing.Color]::FromArgb(180, 83, 9)
         Error        = [System.Drawing.Color]::FromArgb(180, 35, 24)
+        DictionaryHeadword   = [System.Drawing.Color]::FromArgb(0, 0, 0)
+        DictionaryReading    = [System.Drawing.Color]::FromArgb(51, 51, 51)
+        DictionaryChinese    = [System.Drawing.Color]::FromArgb(0, 0, 0)
+        DictionaryExample    = [System.Drawing.Color]::FromArgb(51, 51, 51)
+        DictionarySection    = [System.Drawing.Color]::FromArgb(0, 120, 215)
+        DictionaryPattern    = [System.Drawing.Color]::FromArgb(0, 127, 122)
+        DictionaryJapaneseExample = [System.Drawing.Color]::FromArgb(36, 102, 63)
+        DictionaryJapaneseTranslation = [System.Drawing.Color]::FromArgb(37, 83, 137)
+        DictionaryPosFill    = [System.Drawing.Color]::FromArgb(86, 86, 86)
+        DictionaryPosText    = [System.Drawing.Color]::FromArgb(255, 255, 255)
+        DictionarySourceFill = [System.Drawing.Color]::FromArgb(170, 102, 204)
+        DictionarySourceText = [System.Drawing.Color]::FromArgb(255, 255, 255)
     }
 }
 
@@ -483,6 +552,7 @@ function Update-ResultRichTextScale {
             Body = $ResultState.WordBody
             Text = [string]$ResultState.WordRichText
             Kind = 'words'
+            Entries = @($ResultState.WordRenderEntries)
         },
         [pscustomobject]@{
             Body = $ResultState.MeaningBody
@@ -497,10 +567,17 @@ function Update-ResultRichTextScale {
         $visibleCharacter = [Math]::Max(0, [int]$body.GetCharIndexFromPosition(
             [System.Drawing.Point]::new(0, 0)
         ))
-        $body.Rtf = ConvertTo-SideCardRtf `
-            -Kind $definition.Kind `
-            -BodyText $definition.Text `
-            -Scale $Factor
+        if ($definition.Kind -eq 'words' -and @($definition.Entries).Count -gt 0) {
+            $body.Rtf = ConvertTo-WordCardRtf `
+                -Entries @($definition.Entries) `
+                -Scale $Factor `
+                -SourceLanguage ([string]$ResultState.SourceLanguage)
+        } else {
+            $body.Rtf = ConvertTo-SideCardRtf `
+                -Kind $definition.Kind `
+                -BodyText $definition.Text `
+                -Scale $Factor
+        }
         $body.SelectionStart = [Math]::Min($visibleCharacter, $body.TextLength)
         $body.SelectionLength = 0
         $body.ScrollToCaret()
@@ -508,7 +585,11 @@ function Update-ResultRichTextScale {
 }
 
 function Resize-ResultChromeForScale {
-    param([hashtable]$ResultState, [double]$Factor)
+    param(
+        [hashtable]$ResultState,
+        [double]$Factor,
+        [switch]$PreserveLocation
+    )
 
     if ($null -eq $ResultState) { return }
     if ($ResultState.ContainsKey('IsMinimized') -and $ResultState.IsMinimized) {
@@ -543,9 +624,16 @@ function Resize-ResultChromeForScale {
     }
 
     if ($null -ne $ResultState.Footer -and $null -ne $ResultState.Status -and
-        $null -ne $ResultState.Model -and $null -ne $ResultState.Copy) {
+        $null -ne $ResultState.OcrModel -and $null -ne $ResultState.AnalysisModel -and
+        $null -ne $ResultState.Copy) {
         $statusTop = 7
-        $modelHeight = [Math]::Max(18, [int]$ResultState.Model.Font.Height + 3)
+        $modelHeight = [Math]::Max(
+            28,
+            [Math]::Max(
+                [int]$ResultState.OcrModel.Font.Height + 8,
+                [int]$ResultState.AnalysisModel.Font.Height + 8
+            )
+        )
         $copyTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
             [string]$ResultState.Copy.Text,
             $ResultState.Copy.Font,
@@ -556,13 +644,7 @@ function Resize-ResultChromeForScale {
         $copyHeight = [Math]::Max(34, [int]$copyTextSize.Height + 12)
         $copyWidth = [Math]::Max(103, [int]$copyTextSize.Width + 26)
         $copyLeft = [Math]::Max(130, $contentWidth - 13 - $copyWidth)
-        $settingsSize = if ($null -ne $ResultState.SettingsButton -and
-            -not $ResultState.SettingsButton.IsDisposed) {
-            [Math]::Max(36, [int][Math]::Round(36 * [Math]::Min(1.25, $Factor)))
-        } else {
-            0
-        }
-        $footerTextLeft = if ($settingsSize -gt 0) { 16 + $settingsSize } else { 13 }
+        $footerTextLeft = 13
         $statusWidth = [Math]::Max(80, $copyLeft - $footerTextLeft - 11)
         $statusTextSize = [System.Windows.Forms.TextRenderer]::MeasureText(
             [string]$ResultState.Status.Text,
@@ -583,8 +665,18 @@ function Resize-ResultChromeForScale {
         $ResultState.Status.Bounds = [System.Drawing.Rectangle]::new(
             $footerTextLeft, $statusTop, $statusWidth, $statusHeight
         )
-        $ResultState.Model.Bounds = [System.Drawing.Rectangle]::new(
-            $footerTextLeft, $statusTop + $statusHeight + 1, $statusWidth, $modelHeight
+        $selectorGap = 6
+        $ocrWidth = [Math]::Max(88, [int](($statusWidth - $selectorGap) / 2))
+        $analysisWidth = [Math]::Max(88, $statusWidth - $selectorGap - $ocrWidth)
+        $selectorTop = $statusTop + $statusHeight + 1
+        $ResultState.OcrModel.Bounds = [System.Drawing.Rectangle]::new(
+            $footerTextLeft, $selectorTop, $ocrWidth, $modelHeight
+        )
+        $ResultState.AnalysisModel.Bounds = [System.Drawing.Rectangle]::new(
+            $footerTextLeft + $ocrWidth + $selectorGap,
+            $selectorTop,
+            $analysisWidth,
+            $modelHeight
         )
         $ResultState.Copy.Bounds = [System.Drawing.Rectangle]::new(
             $copyLeft,
@@ -592,21 +684,11 @@ function Resize-ResultChromeForScale {
             $copyWidth,
             $copyHeight
         )
-        if ($null -ne $ResultState.SettingsButton -and
-            -not $ResultState.SettingsButton.IsDisposed -and $settingsSize -gt 0) {
-            $ResultState.SettingsButton.Bounds = [System.Drawing.Rectangle]::new(
-                8,
-                [Math]::Max(0, [int](($footerHeight - $settingsSize) / 2)),
-                $settingsSize,
-                $settingsSize
-            )
-        }
         if ($null -ne $ResultState.SettingsPanel -and
             -not $ResultState.SettingsPanel.IsDisposed) {
-            $panelBottom = $ResultState.Footer.Top - 8
             $ResultState.SettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
-                8,
-                [Math]::Max(49, $panelBottom - $ResultState.SettingsPanel.Height),
+                [Math]::Max(8, $contentWidth - $ResultState.SettingsPanel.Width - 8),
+                50,
                 $ResultState.SettingsPanel.Width,
                 $ResultState.SettingsPanel.Height
             )
@@ -624,9 +706,11 @@ function Resize-ResultChromeForScale {
             if ($ResultState.Form.Height -lt $scaledMinimumHeight) {
                 $ResultState.Form.Height = $scaledMinimumHeight
             }
-            Set-FormInsideBounds `
-                -Form $ResultState.Form `
-                -VirtualBounds $ResultState.VirtualBounds
+            if (-not $PreserveLocation) {
+                Set-FormInsideBounds `
+                    -Form $ResultState.Form `
+                    -VirtualBounds $ResultState.VirtualBounds
+            }
         }
     }
 }
@@ -695,19 +779,23 @@ function Apply-ResultFontScale {
             [System.Drawing.FontStyle]::Regular
         )
     }
-    if ($null -ne $ResultState.Model) {
-        $ResultState.Model.Font = [System.Drawing.Font]::new(
-            'Segoe UI',
-            [single](8 * $factor),
-            [System.Drawing.FontStyle]::Regular
-        )
-    }
-    if ($null -ne $ResultState.WordSourceLayout) {
-        Set-ResultWordSources `
-            -ResultState $ResultState `
-            -Entries @($ResultState.WordEntries)
+    foreach ($modelButton in @($ResultState.OcrModel, $ResultState.AnalysisModel)) {
+        if ($null -ne $modelButton -and -not $modelButton.IsDisposed) {
+            $modelButton.Font = [System.Drawing.Font]::new(
+                'Segoe UI',
+                [single](8 * $factor),
+                [System.Drawing.FontStyle]::Regular
+            )
+        }
     }
     Update-ResultRichTextScale -ResultState $ResultState -Factor $factor
+    if ($null -ne $ResultState.WordPanel) {
+        Set-ResultWordTags `
+            -ResultState $ResultState `
+            -Entries @($ResultState.WordRenderEntries)
+        Refresh-ResultWordTagPositions -ResultState $ResultState
+        Queue-ResultWordTagPositionRefresh -ResultState $ResultState
+    }
     Resize-ResultChromeForScale -ResultState $ResultState -Factor $factor
 }
 
@@ -816,6 +904,415 @@ function ConvertTo-SideCardRtf {
     return $builder.ToString()
 }
 
+function ConvertTo-RtfColorDirective {
+    param([System.Drawing.Color]$Color)
+
+    return ('\red{0}\green{1}\blue{2}' -f $Color.R, $Color.G, $Color.B)
+}
+
+function Get-ScaledRtfHalfPoints {
+    param(
+        [int]$HalfPoints,
+        [double]$Scale,
+        [int]$Minimum = 14
+    )
+
+    $safeScale = [Math]::Min(1.6, [Math]::Max(0.8, $Scale))
+    return [Math]::Max($Minimum, [int][Math]::Round($HalfPoints * $safeScale))
+}
+
+function Get-DictionaryPartOfSpeechTags {
+    param([string]$Text)
+
+    $tags = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($part in @($Text -split '\s*·\s*')) {
+        $tag = $part.Trim()
+        if ([string]::IsNullOrWhiteSpace($tag)) { continue }
+        $key = [regex]::Replace($tag, '\s*\([^)]*\)\s*', '').Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($key)) { $key = $tag.ToLowerInvariant() }
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        [void]$tags.Add($tag)
+        if ($tags.Count -ge 4) { break }
+    }
+    return $tags.ToArray()
+}
+
+function Test-DictionaryCjkText {
+    param([string]$Text)
+
+    return $Text -match '[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]'
+}
+
+function Test-DictionarySectionLine {
+    param([string]$Text)
+
+    return $Text -match '^(?:Synonyms?|Word Origin|Verb Forms?|Phrasal Verbs?|Idioms?|Collocations?|Grammar|Usage|More Like This|Word Family|Language Bank|Extra Examples|Which Word|Thesaurus|Patterns|Homophones?)\b'
+}
+
+# Mirrors Yomitan's display structure within the RTF control: a 2em headword,
+# 0.75em reading, compact tag row, ordered senses, indented examples, and quiet
+# model context. OALD-specific Chinese emphasis follows its bundled styles.css.
+function ConvertTo-WordCardRtf {
+    param(
+        [object[]]$Entries,
+        [hashtable]$Palette = (Get-CardPalette),
+        [double]$Scale = 1.0,
+        [string]$SourceLanguage = ''
+    )
+
+    $safeEntries = @($Entries)
+    if ($safeEntries.Count -eq 0) {
+        return ConvertTo-SideCardRtf -Kind words -BodyText '没有可显示的单词释义。' `
+            -Palette $Palette -Scale $Scale
+    }
+
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('{\rtf1\ansi\ansicpg65001\deff0')
+    [void]$builder.Append('{\fonttbl{\f0 Segoe UI;}{\f1 Segoe UI Semibold;}{\f2 Yu Gothic UI;}{\f3 Microsoft YaHei UI;}}')
+    $colorEntries = @(
+        $Palette.Text,
+        $Palette.TextMuted,
+        $Palette.Primary,
+        $Palette.TextFaint,
+        $Palette.Border,
+        [System.Drawing.Color]::White,
+        $Palette.DictionaryHeadword,
+        $Palette.DictionaryReading,
+        $Palette.DictionaryPosFill,
+        $Palette.DictionaryPosText,
+        $Palette.DictionarySourceFill,
+        $Palette.DictionarySourceText,
+        $Palette.DictionaryExample,
+        $Palette.DictionaryChinese,
+        $Palette.DictionarySection,
+        $Palette.PrimarySoft,
+        $Palette.SurfaceMuted,
+        $Palette.Success,
+        $Palette.Warning,
+        $Palette.DictionaryPattern,
+        $Palette.DictionaryJapaneseExample,
+        $Palette.DictionaryJapaneseTranslation
+    )
+    $colorTokens = @($colorEntries | ForEach-Object { ConvertTo-RtfColorDirective -Color $_ })
+    [void]$builder.Append('{\colortbl ;' + ($colorTokens -join ';') + ';}')
+    [void]$builder.Append(
+        ('\viewkind4\uc1\pard\f0\fs{0}\cf1 ' -f (Get-ScaledRtfHalfPoints 18 $Scale))
+    )
+
+    $speakerIcon = [char]::ConvertFromUtf32(0x1F508)
+    $linkIcon = [char]::ConvertFromUtf32(0x1F517)
+    $variationSelector = [string][char]0xFE0F
+    $entryIndex = 0
+    $tagRowIndex = 0
+    foreach ($entry in $safeEntries) {
+        if ($null -eq $entry) { continue }
+        if ($entry -is [string] -or $entry -is [ValueType]) {
+            $scalar = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 600
+            if ([string]::IsNullOrWhiteSpace($scalar)) { continue }
+            if ($entryIndex -gt 0) { [void]$builder.Append('\par\par') }
+            [void]$builder.Append(
+                ('\pard\sb80\sa60\f1\fs{0}\cf3\b ' -f
+                    (Get-ScaledRtfHalfPoints 24 $Scale)) +
+                (ConvertTo-RtfEscapedText -Text $scalar) + '\b0\par'
+            )
+            $entryIndex++
+            continue
+        }
+
+        $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'Word') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($word)) {
+            $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'word') -MaximumLength 300
+        }
+        $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'Phonetic') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($phonetic)) {
+            $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'phonetic') -MaximumLength 300
+        }
+        $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'PartOfSpeech') -MaximumLength 200
+        if ([string]::IsNullOrWhiteSpace($partOfSpeech)) {
+            $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'partOfSpeech') -MaximumLength 200
+        }
+        $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty $entry 'DefinitionEn') -MaximumLength 2000
+        if ([string]::IsNullOrWhiteSpace($definitionEn)) {
+            $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty $entry 'definitionEn') -MaximumLength 2000
+        }
+        $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'DictionarySource') -MaximumLength 2000
+        if ([string]::IsNullOrWhiteSpace($dictionarySource)) {
+            $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionarySource') -MaximumLength 2000
+        }
+        $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'DictionaryHeadword') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($dictionaryHeadword)) {
+            $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryHeadword') -MaximumLength 300
+        }
+        $dictionaryReading = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'DictionaryReading') -MaximumLength 300
+        if ([string]::IsNullOrWhiteSpace($dictionaryReading)) {
+            $dictionaryReading = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryReading') -MaximumLength 300
+        }
+        if ([string]::IsNullOrWhiteSpace($phonetic) -and
+            -not [string]::IsNullOrWhiteSpace($dictionaryReading)) {
+            $phonetic = $dictionaryReading
+        }
+        $meanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'MeaningsZh')
+        if ($meanings.Count -eq 0) {
+            $meanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'meaningsZh')
+        }
+        $modelMeanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'ModelMeaningsZh')
+        if ($modelMeanings.Count -eq 0) {
+            $modelMeanings = @(Get-ResultArrayProperty -InputObject $entry -Name 'modelMeaningsZh')
+        }
+        if ([string]::IsNullOrWhiteSpace($word) -and
+            [string]::IsNullOrWhiteSpace($dictionaryHeadword) -and
+            $meanings.Count -eq 0 -and $modelMeanings.Count -eq 0 -and
+            [string]::IsNullOrWhiteSpace($definitionEn)) {
+            continue
+        }
+
+        if ($entryIndex -gt 0) {
+            [void]$builder.Append('\pard\sb180\sa120\brdrb\brdrs\brdrw4\brdrcf5\par')
+        }
+
+        $headword = if (-not [string]::IsNullOrWhiteSpace($dictionaryHeadword)) {
+            $dictionaryHeadword
+        } else {
+            $word
+        }
+        $headwordFont = if ($SourceLanguage -eq 'ja') { '\f2' } else { '\f1' }
+        $headwordColor = if ([string]::IsNullOrWhiteSpace($dictionarySource)) { '\cf1' } else { '\cf7' }
+        if ([string]::IsNullOrWhiteSpace($headword)) { $headword = $word }
+        [void]$builder.Append(
+            ('\pard\ri1600\sb30\sa30{0}\fs{1}{2}\b ' -f
+                $headwordFont,
+                (Get-ScaledRtfHalfPoints 30 $Scale),
+                $headwordColor) +
+            (ConvertTo-RtfEscapedText -Text $headword)
+        )
+        if (-not [string]::IsNullOrWhiteSpace($word) -and
+            $word -ne $headword) {
+            [void]$builder.Append(
+                ('\b0{0}\fs{1}\cf8  {2}  ' -f
+                    $headwordFont,
+                    (Get-ScaledRtfHalfPoints 22 $Scale),
+                    (ConvertTo-RtfEscapedText -Text '→')) +
+                (ConvertTo-RtfEscapedText -Text $word)
+            )
+        }
+        if (-not [string]::IsNullOrWhiteSpace($phonetic)) {
+            [void]$builder.Append(
+                ('\b0\f0\fs{0}\cf8  /{1}/' -f
+                    (Get-ScaledRtfHalfPoints 23 $Scale),
+                    (ConvertTo-RtfEscapedText -Text $phonetic.Trim('/')))
+            )
+        }
+        [void]$builder.Append('\b0\par')
+
+        $tags = @(Get-DictionaryPartOfSpeechTags -Text $partOfSpeech)
+        if ($tags.Count -gt 0 -or
+            -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
+            $tagAnchor = [string][char](0xE000 + [Math]::Min($tagRowIndex, 0x00FF))
+            $tagAnchorRtf = ConvertTo-RtfEscapedText -Text $tagAnchor
+            $tagLineTwips = [int][Math]::Ceiling(28 * $Scale * 20)
+            [void]$builder.Append(
+                ('\pard\sb0\sa20\sl{0}\slmult0\f0\fs{1}\cf17\highlight0 {{\fs2\cf17 {2}}}\par' -f
+                    $tagLineTwips,
+                    (Get-ScaledRtfHalfPoints 40 $Scale),
+                    $tagAnchorRtf)
+            )
+            $tagRowIndex++
+        }
+
+        $usesJapaneseExamplePairs = (
+            $SourceLanguage -eq 'ja' -and
+            $dictionarySource -match '小学館'
+        )
+        $japaneseExampleAwaitingTranslation = $false
+        if ($modelMeanings.Count -gt 0) {
+            $contextMeanings = New-Object System.Collections.Generic.List[string]
+            foreach ($modelMeaning in @($modelMeanings | Select-Object -First 4)) {
+                $modelText = Limit-DisplayText -Value $modelMeaning -MaximumLength 1000
+                if (-not [string]::IsNullOrWhiteSpace($modelText)) {
+                    [void]$contextMeanings.Add($modelText.Trim())
+                }
+            }
+            if ($contextMeanings.Count -gt 0) {
+                [void]$builder.Append(
+                    ('\pard\li40\sb75\sa90\f1\fs{0}\cf3\b {1}\b0  \f0\fs{2}\cf1 {3}\par' -f
+                        (Get-ScaledRtfHalfPoints 16 $Scale),
+                        (ConvertTo-RtfEscapedText -Text '语境译义'),
+                        (Get-ScaledRtfHalfPoints 19 $Scale),
+                        (ConvertTo-RtfEscapedText -Text ($contextMeanings -join '；')))
+                )
+            }
+        }
+        $meaningIndex = 0
+        foreach ($meaning in $meanings) {
+            $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
+            if ([string]::IsNullOrWhiteSpace($meaningText)) { continue }
+            if ($meaningIndex -gt 0) {
+                [void]$builder.Append('\pard\sb150\sa90\brdrb\brdrs\brdrw4\brdrcf5\par')
+            }
+            $meaningLines = @($meaningText.Trim() -split '\r?\n')
+            $lineIndex = 0
+            $previousKind = 'definition'
+            foreach ($rawLine in $meaningLines) {
+                $line = ConvertTo-SafeDisplayText $rawLine
+                $line = $line.Replace($speakerIcon, '').Replace($linkIcon, '')
+                $line = $line.Replace($variationSelector, '').Trim()
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                if ($lineIndex -eq 0 -and $line -match '^(?:UK(?:/US)?|US):') {
+                    if (-not [string]::IsNullOrWhiteSpace($phonetic)) {
+                        $lineIndex++
+                        continue
+                    }
+                }
+                if ($lineIndex -eq 0 -and -not [string]::IsNullOrWhiteSpace($headword)) {
+                    $compactLookupLine = [regex]::Replace($line, '\s+', '')
+                    $dictionaryReadingForLine = if (
+                        -not [string]::IsNullOrWhiteSpace($dictionaryReading)
+                    ) {
+                        $dictionaryReading
+                    } else {
+                        $phonetic
+                    }
+                    $compactHeadwordReading = [regex]::Replace(
+                        ([string]$headword + [string]$dictionaryReadingForLine),
+                        '\s+',
+                        ''
+                    )
+                    if (-not [string]::IsNullOrWhiteSpace($compactHeadwordReading) -and
+                        $compactLookupLine -eq $compactHeadwordReading) {
+                        $lineIndex++
+                        continue
+                    }
+                }
+
+                if ($line -match '^(\d+(?:\.)?|[\u2460-\u2473])\s*(.*)$') {
+                    $senseNumber = $Matches[1]
+                    $senseLabel = $Matches[2]
+                    [void]$builder.Append(
+                        ('\pard\li40\sb110\sa35\f1\fs{0}\cf1\b {1}  \b0\f0\fs{2}\cf15 {3}\par' -f
+                            (Get-ScaledRtfHalfPoints 20 $Scale),
+                            (ConvertTo-RtfEscapedText -Text $senseNumber),
+                            (Get-ScaledRtfHalfPoints 17 $Scale),
+                            (ConvertTo-RtfEscapedText -Text $senseLabel))
+                    )
+                    $previousKind = 'sense'
+                    $japaneseExampleAwaitingTranslation = $false
+                } elseif ($line -match '^•\s*(.*)$') {
+                    $exampleText = $Matches[1].Trim()
+                    $phrase = ''
+                    if ($exampleText -match '^(\[[^\]]+\])\s*(.*)$') {
+                        $phrase = $Matches[1]
+                        $exampleText = $Matches[2]
+                    }
+                    [void]$builder.Append(
+                        ('\pard\li430\fi-220\sb30\sa15\f0\fs{0}\cf2 {1} ' -f
+                            (Get-ScaledRtfHalfPoints 19 $Scale),
+                            (ConvertTo-RtfEscapedText -Text '•'))
+                    )
+                    if (-not [string]::IsNullOrWhiteSpace($phrase)) {
+                        [void]$builder.Append(
+                            ('\f1\b\cf20  {0}  \b0\f0\cf1' -f
+                                (ConvertTo-RtfEscapedText -Text $phrase))
+                        )
+                    }
+                    [void]$builder.Append(
+                        ('\cf13 ' + (ConvertTo-RtfEscapedText -Text $exampleText) + '\par')
+                    )
+                    $previousKind = 'example'
+                } elseif (Test-DictionarySectionLine -Text $line) {
+                    [void]$builder.Append(
+                        ('\pard\li40\sb120\sa40\f1\fs{0}\cf18\b ' -f
+                            (Get-ScaledRtfHalfPoints 18 $Scale)) +
+                        (ConvertTo-RtfEscapedText -Text $line) + '\b0\par'
+                    )
+                    $previousKind = 'section'
+                } elseif ($usesJapaneseExamplePairs -and
+                    $previousKind -in @(
+                        'sense',
+                        'japanese-example',
+                        'japanese-example-translation'
+                    )) {
+                    if (-not $japaneseExampleAwaitingTranslation) {
+                        [void]$builder.Append(
+                            ('\pard\li240\sb25\sa15\f0\fs{0}\cf21 {1}\par' -f
+                                (Get-ScaledRtfHalfPoints 19 $Scale),
+                                (ConvertTo-RtfEscapedText -Text $line))
+                        )
+                        $previousKind = 'japanese-example'
+                        $japaneseExampleAwaitingTranslation = $true
+                    } else {
+                        [void]$builder.Append(
+                            ('\pard\li430\sb0\sa55\f0\fs{0}\cf22 {1}\par' -f
+                                (Get-ScaledRtfHalfPoints 19 $Scale),
+                                (ConvertTo-RtfEscapedText -Text $line))
+                        )
+                        $previousKind = 'japanese-example-translation'
+                        $japaneseExampleAwaitingTranslation = $false
+                    }
+                } elseif (Test-DictionaryCjkText -Text $line) {
+                    $isDefinitionTranslation = $previousKind -eq 'definition'
+                    $isExampleTranslation = $previousKind -eq 'example'
+                    $indent = if ($isExampleTranslation) { 430 } else { 180 }
+                    $color = if ($isExampleTranslation) { 13 } elseif ($isDefinitionTranslation) { 14 } else { 2 }
+                    $weight = if ($isDefinitionTranslation) { '\b' } else { '' }
+                    $weightReset = if ($isDefinitionTranslation) { '\b0' } else { '' }
+                    [void]$builder.Append(
+                        ('\pard\li{0}\sb0\sa30\f0\fs{1}\cf{2}{3} ' -f
+                            $indent,
+                            (Get-ScaledRtfHalfPoints 19 $Scale),
+                            $color,
+                            $weight) +
+                        (ConvertTo-RtfEscapedText -Text $line) + $weightReset + '\par'
+                    )
+                    if ($isDefinitionTranslation -or $isExampleTranslation) {
+                        $previousKind = 'translation'
+                    }
+                } else {
+                    $isMetadata = (
+                        $line.Length -le 140 -and
+                        $line -match '(?:formal|informal|often passive|British English|American English|specialist|approving|disapproving|humorous| figurative| literary)'
+                    )
+                    $color = if ($isMetadata) { 2 } else { 1 }
+                    $size = if ($isMetadata) { 17 } else { 19 }
+                    [void]$builder.Append(
+                        ('\pard\li180\sb15\sa30\f0\fs{0}\cf{1} ' -f
+                            (Get-ScaledRtfHalfPoints $size $Scale),
+                            $color) +
+                        (ConvertTo-RtfEscapedText -Text $line) + '\par'
+                    )
+                    $previousKind = if ($isMetadata) { 'metadata' } else { 'definition' }
+                }
+                $lineIndex++
+            }
+            $meaningIndex++
+        }
+
+        if ([string]::IsNullOrWhiteSpace($dictionarySource) -and
+            -not [string]::IsNullOrWhiteSpace($definitionEn)) {
+            [void]$builder.Append(
+                ('\pard\li40\sb100\sa35\f1\fs{0}\cf18\b {1}\b0\par' -f
+                    (Get-ScaledRtfHalfPoints 16 $Scale),
+                    (ConvertTo-RtfEscapedText -Text '英文释义')) +
+                ('\pard\li180\sb0\sa30\f0\fs{0}\cf1 {1}\par' -f
+                    (Get-ScaledRtfHalfPoints 19 $Scale),
+                    (ConvertTo-RtfEscapedText -Text $definitionEn.Trim()))
+            )
+        }
+        $entryIndex++
+    }
+
+    if ($entryIndex -eq 0) {
+        [void]$builder.Append(
+            ('\pard\sb80\sa60\f0\fs{0}\cf2 {1}\par' -f
+                (Get-ScaledRtfHalfPoints 19 $Scale),
+                (ConvertTo-RtfEscapedText -Text '没有可显示的单词释义。'))
+        )
+    }
+    [void]$builder.Append('}')
+    return $builder.ToString()
+}
+
 function ConvertTo-WordCardText {
     param(
         [object[]]$Entries,
@@ -861,7 +1358,9 @@ function ConvertTo-WordCardText {
         }
         if (-not [string]::IsNullOrWhiteSpace($phonetic)) { [void]$headerParts.Add(('/{0}/' -f $phonetic.Trim('/'))) }
         if (-not [string]::IsNullOrWhiteSpace($partOfSpeech)) { [void]$headerParts.Add(('[{0}]' -f $partOfSpeech)) }
-        if ($headerParts.Count -eq 0 -and [string]::IsNullOrWhiteSpace($definitionEn) -and $meanings.Count -eq 0) {
+        if ($headerParts.Count -eq 0 -and
+            [string]::IsNullOrWhiteSpace($definitionEn) -and
+            $meanings.Count -eq 0 -and $modelMeanings.Count -eq 0) {
             continue
         }
 
@@ -894,14 +1393,14 @@ function ConvertTo-WordCardText {
         if (-not [string]::IsNullOrWhiteSpace($definitionEn)) {
             [void]$lines.Add(('  英文释义：{0}' -f $definitionEn.Trim()))
         }
-        if (@($modelMeanings).Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
-            [void]$lines.Add('  模型语境补充：')
+        if (@($modelMeanings).Count -gt 0) {
             $modelMeaningCount = 0
             foreach ($modelMeaning in $modelMeanings) {
                 if ($modelMeaningCount -ge 4) { break }
                 $modelMeaningText = Limit-DisplayText -Value $modelMeaning -MaximumLength 1000
                 if ([string]::IsNullOrWhiteSpace($modelMeaningText)) { continue }
-                [void]$lines.Add(('  · {0}' -f $modelMeaningText.Trim()))
+                $label = if ($modelMeaningCount -eq 0) { '语境译义：' } else { '' }
+                [void]$lines.Add(('  {0}{1}' -f $label, $modelMeaningText.Trim()))
                 $modelMeaningCount++
             }
         }
@@ -1046,6 +1545,55 @@ function ConvertTo-GrammarCardText {
     return (($lines -join [Environment]::NewLine).Trim())
 }
 
+function ConvertTo-ResultExplanationText {
+    param($Value)
+
+    $text = Limit-DisplayText -Value $Value
+    $trimmed = $text.Trim()
+    if ($trimmed.StartsWith('```')) {
+        $trimmed = $trimmed -replace '^```(?:json)?\s*', ''
+        $trimmed = $trimmed -replace '\s*```\s*$', ''
+    }
+    $looksLikeModelEnvelope = (
+        $trimmed.StartsWith('{') -and
+        $trimmed -match '"(?:sourceLanguage|sourceType|recognizedText|translationZh|translationEn|explanation|words|grammar|collocations|pitfalls|markdown)"\s*:'
+    )
+    if (-not $looksLikeModelEnvelope) {
+        return $trimmed
+    }
+
+    try {
+        $parsed = $trimmed | ConvertFrom-Json
+        $parsedExplanation = Get-ObjectProperty `
+            -InputObject $parsed `
+            -Name 'explanation'
+        $cleanParsedExplanation = Limit-DisplayText -Value $parsedExplanation
+        if (-not [string]::IsNullOrWhiteSpace($cleanParsedExplanation)) {
+            return $cleanParsedExplanation
+        }
+    } catch {
+        # Continue with the tolerant string-field extraction below.
+    }
+
+    $marker = [regex]::Match($trimmed, '"explanation"\s*:\s*"')
+    if (-not $marker.Success) {
+        return ''
+    }
+    $rawValue = $trimmed.Substring($marker.Index + $marker.Length)
+    $closingMatch = [regex]::Match($rawValue, '"\s*(?:}\s*)?(?:```\s*)?$')
+    if ($closingMatch.Success) {
+        $rawValue = $rawValue.Substring(0, $closingMatch.Index)
+    } else {
+        $rawValue = $rawValue -replace '}\s*$', ''
+    }
+    try {
+        $rawValue = [regex]::Unescape($rawValue)
+    } catch {
+        $rawValue = $rawValue.Replace('\"', '"').Replace('\n', [Environment]::NewLine)
+    }
+    return Limit-DisplayText -Value $rawValue
+}
+
 function ConvertTo-ResultReportText {
     param(
         [string]$RecognizedText,
@@ -1095,7 +1643,8 @@ function Get-ResultViewContent {
     $translationZh = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'translationZh')
     $translationEn = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'translationEn')
     if ($sourceLanguage -ne 'en') { $translationEn = '' }
-    $explanation = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'explanation')
+    $explanation = ConvertTo-ResultExplanationText `
+        -Value (Get-ObjectProperty -InputObject $structured -Name 'explanation')
     $words = @(Get-ResultArrayProperty -InputObject $structured -Name 'words')
     $lookupWords = @(Get-ResultArrayProperty -InputObject $structured -Name 'lookupWords')
     $lookupSegments = @(
@@ -1115,9 +1664,73 @@ function Get-ResultViewContent {
     $resultModel = ConvertTo-SafeSingleLineText -Value (
         Get-ObjectProperty -InputObject $Result -Name 'model'
     ) -MaximumLength 300
-    $availableModels = @(
-        ConvertTo-ResultModelOptions `
-            -Entries @(Get-ResultArrayProperty -InputObject $Result -Name 'availableModels')
+    $resultPhase = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectPropertyAny $Result @('phase', 'status')
+    ) -MaximumLength 80
+    if ([string]::IsNullOrWhiteSpace($resultPhase)) {
+        $resultPhase = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectPropertyAny $structured @('phase', 'status')
+        ) -MaximumLength 80
+    }
+    $resultPhase = ($resultPhase.ToLowerInvariant() -replace '[^a-z]+', '-').Trim('-')
+    $availableModelEntries = @(
+        Get-ResultArrayProperty -InputObject $Result -Name 'availableModels'
+    )
+    $ocrModelEntries = @(
+        Get-ResultArrayProperty -InputObject $Result -Name 'ocrModels'
+    )
+    if ($ocrModelEntries.Count -eq 0) {
+        $ocrModelEntries = @(
+            Get-ResultArrayProperty -InputObject $Result -Name 'availableOcrModels'
+        )
+    }
+    if ($ocrModelEntries.Count -eq 0) {
+        $nestedOcrModels = Get-ResultPropertyPath -InputObject $Result -Path 'models.ocr.models'
+        if ($null -ne $nestedOcrModels) { $ocrModelEntries = @($nestedOcrModels) }
+    }
+    if ($ocrModelEntries.Count -eq 0) {
+        $ocrModelEntries = $availableModelEntries
+    }
+    $analysisModelEntries = @(
+        Get-ResultArrayProperty -InputObject $Result -Name 'analysisModels'
+    )
+    if ($analysisModelEntries.Count -eq 0) {
+        $analysisModelEntries = @(
+            Get-ResultArrayProperty -InputObject $Result -Name 'availableAnalysisModels'
+        )
+    }
+    if ($analysisModelEntries.Count -eq 0) {
+        $nestedAnalysisModels = Get-ResultPropertyPath -InputObject $Result -Path 'models.analysis.models'
+        if ($null -ne $nestedAnalysisModels) {
+            $analysisModelEntries = @($nestedAnalysisModels)
+        }
+    }
+    if ($analysisModelEntries.Count -eq 0) {
+        $analysisModelEntries = $availableModelEntries
+    }
+    $ocrModels = @(ConvertTo-ResultModelOptions -Entries $ocrModelEntries)
+    $analysisModels = @(ConvertTo-ResultModelOptions -Entries $analysisModelEntries)
+    $ocrProvider = Get-ResultModelSelectionValue -InputObject $Result -Names @(
+        'ocrProvider', 'modelSettings.ocrProvider', 'models.ocr.provider', 'ocr.provider'
+    )
+    $ocrModel = Get-ResultModelSelectionValue -InputObject $Result -Names @(
+        'ocrModel', 'modelSettings.ocrModel', 'models.ocr.model', 'ocr.model'
+    )
+    $analysisProvider = Get-ResultModelSelectionValue -InputObject $Result -Names @(
+        'analysisProvider', 'modelSettings.analysisProvider',
+        'models.analysis.provider', 'analysis.provider'
+    )
+    $analysisModel = Get-ResultModelSelectionValue -InputObject $Result -Names @(
+        'analysisModel', 'modelSettings.analysisModel',
+        'models.analysis.model', 'analysis.model'
+    )
+    if ([string]::IsNullOrWhiteSpace($ocrProvider)) { $ocrProvider = $resultProvider }
+    if ([string]::IsNullOrWhiteSpace($ocrModel)) { $ocrModel = $resultModel }
+    if ([string]::IsNullOrWhiteSpace($analysisProvider)) { $analysisProvider = $resultProvider }
+    if ([string]::IsNullOrWhiteSpace($analysisModel)) { $analysisModel = $resultModel }
+    $lookupUrl = Get-ResultModelSelectionValue -InputObject $Result -Names @(
+        'lookupUrl', 'wordLookupUrl', 'lookup.url', 'wordLookup.url',
+        'structured.lookupUrl', 'structured.wordLookup.url'
     )
     $fallbackText = Get-FirstDisplayText -Values @($structuredMarkdown, $rootMarkdown, $rootText)
     $wordLookupData = Get-WordLookupData -Entries $words
@@ -1152,7 +1765,9 @@ function Get-ResultViewContent {
             $mainCaption = '语境释义'
         }
         $mainText = Get-FirstDisplayText -Values @($translationZh, $translationEn, $structuredMarkdown, $rootMarkdown, $rootText)
-        if ([string]::IsNullOrWhiteSpace($mainText)) {
+        if ([string]::IsNullOrWhiteSpace($mainText) -and $resultPhase -eq 'ocr') {
+            $mainText = '正在识别屏幕文字，完成后会显示译文。'
+        } elseif ([string]::IsNullOrWhiteSpace($mainText)) {
             $mainText = '模型返回了结构化解析，但没有单独的译文。'
         }
         $originalText = $recognizedText
@@ -1192,6 +1807,9 @@ function Get-ResultViewContent {
         SourceType        = $sourceType
         SourceLanguage    = $sourceLanguage
         SourceTypeLabel   = $sourceTypeLabel
+        Phase             = $resultPhase
+        TranslationZh     = $translationZh
+        HasTranslation    = -not [string]::IsNullOrWhiteSpace($translationZh)
         MainCaption       = $mainCaption
         MainText          = $mainText.Trim()
         OriginalText      = $originalText.Trim()
@@ -1210,9 +1828,16 @@ function Get-ResultViewContent {
         }
         Mode              = $mode
         ReportText        = $reportText.Trim()
-        Provider          = $resultProvider
-        Model             = $resultModel
-        AvailableModels   = @($availableModels)
+        Provider          = $analysisProvider
+        Model             = $analysisModel
+        AvailableModels   = @($analysisModels)
+        OcrProvider       = $ocrProvider
+        OcrModel          = $ocrModel
+        OcrModels         = @($ocrModels)
+        AnalysisProvider  = $analysisProvider
+        AnalysisModel     = $analysisModel
+        AnalysisModels    = @($analysisModels)
+        LookupUrl         = $lookupUrl
     }
 }
 
@@ -1232,10 +1857,119 @@ function Get-RectangleIntersectionArea {
     return [Int64](($right - $left) * ($bottom - $top))
 }
 
+function Get-ResultWindowPreferredSize {
+    param(
+        [System.Drawing.Rectangle]$VirtualBounds,
+        [System.Drawing.Point]$TargetPoint
+    )
+
+    $padding = 12
+    $availableWidth = [Math]::Max(320, $VirtualBounds.Width - (2 * $padding))
+    $availableHeight = [Math]::Max(360, $VirtualBounds.Height - (2 * $padding))
+    $defaultWidth = [Math]::Min(980, $availableWidth)
+    $defaultHeight = [Math]::Min(760, $availableHeight)
+    if (-not [System.IO.File]::Exists($script:ResultWindowStatePath)) {
+        return [pscustomobject]@{
+            Width = $defaultWidth
+            Height = $defaultHeight
+        }
+    }
+
+    $savedState = $null
+    try {
+        $savedState = Read-Utf8JsonFile -Path $script:ResultWindowStatePath
+    } catch {
+        Write-Log -Level WARN -Message (
+            'Could not read saved screenshot result window size; using the default size.'
+        ) -Exception $_.Exception
+    }
+    $widthDip = Get-ObjectPropertyAny `
+        -InputObject $savedState `
+        -Names @('widthDip', 'WidthDip')
+    $heightDip = Get-ObjectPropertyAny `
+        -InputObject $savedState `
+        -Names @('heightDip', 'HeightDip')
+    if ($null -eq $widthDip -or $null -eq $heightDip -or
+        [double]$widthDip -le 0 -or [double]$heightDip -le 0) {
+        return [pscustomobject]@{
+            Width = $defaultWidth
+            Height = $defaultHeight
+        }
+    }
+
+    $targetDpi = 0
+    try {
+        $targetDpi = [uint32][DshCapture.NativeMethods]::GetDpiForPoint(
+            $TargetPoint.X,
+            $TargetPoint.Y
+        )
+    } catch {
+        Write-Log -Level DEBUG -Message (
+            'Could not resolve the target DPI for the saved result window size.'
+        ) -Exception $_.Exception
+    }
+    $dpiScale = if ($targetDpi -gt 0) {
+        [double]$targetDpi / 96.0
+    } else {
+        1.0
+    }
+    $minimumWidth = [Math]::Min(560, $availableWidth)
+    $minimumHeight = [Math]::Min(420, $availableHeight)
+    $width = [Math]::Min(
+        $availableWidth,
+        [Math]::Max($minimumWidth, [int][Math]::Round($widthDip * $dpiScale))
+    )
+    $height = [Math]::Min(
+        $availableHeight,
+        [Math]::Max($minimumHeight, [int][Math]::Round($heightDip * $dpiScale))
+    )
+    return [pscustomobject]@{
+        Width = $width
+        Height = $height
+    }
+}
+
+function Save-ResultWindowPreferredSize {
+    param([System.Windows.Forms.Form]$Form)
+
+    if ($null -eq $Form -or $Form.IsDisposed -or
+        $Form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal -or
+        $Form.Width -lt 200 -or $Form.Height -lt 200) {
+        return
+    }
+    $dpi = if ($Form.IsHandleCreated) {
+        [uint32][DshCapture.NativeMethods]::GetDpiForWindow($Form.Handle)
+    } else {
+        [uint32]$Form.DeviceDpi
+    }
+    if ($dpi -eq 0) { $dpi = 96 }
+    $widthDip = [int][Math]::Round($Form.Width * 96.0 / $dpi)
+    $heightDip = [int][Math]::Round($Form.Height * 96.0 / $dpi)
+    $payload = [ordered]@{
+        version = 1
+        widthDip = $widthDip
+        heightDip = $heightDip
+        updatedAt = (Get-Date).ToString('o')
+    }
+    try {
+        Write-Utf8JsonFileAtomic -Path $script:ResultWindowStatePath -Value $payload
+        Write-Log -Message (
+            'Saved result window size: {0}x{1} DIP ({2}x{3} px at {4} DPI).' -f
+            $widthDip, $heightDip, $Form.Width, $Form.Height, $dpi
+        )
+    } catch {
+        Write-Log -Level WARN -Message (
+            'Could not save the screenshot result window size.'
+        ) -Exception $_.Exception
+    }
+}
+
 function Get-ResultCardLayout {
     param(
         [System.Drawing.Rectangle]$VirtualBounds,
-        [System.Drawing.Rectangle]$SelectionBounds
+        [System.Drawing.Rectangle]$SelectionBounds,
+        [int]$PreferredWidth = 0,
+        [int]$PreferredHeight = 0
     )
 
     $padding = 12
@@ -1248,10 +1982,18 @@ function Get-ResultCardLayout {
         $selection = [System.Drawing.Rectangle]::new($selectionPoint.X, $selectionPoint.Y, 1, 1)
     }
 
-    # A single, stable result window is easier to drag, close, and read than a
-    # translation card plus two independent side windows.
-    $groupWidth = [Math]::Min(980, $availableWidth)
-    $groupHeight = [Math]::Min(760, $availableHeight)
+    # Reuse the size of the user's last manual resize while keeping the current
+    # search-area-aware placement and screen containment.
+    $groupWidth = if ($PreferredWidth -gt 0) {
+        [Math]::Min($PreferredWidth, $availableWidth)
+    } else {
+        [Math]::Min(980, $availableWidth)
+    }
+    $groupHeight = if ($PreferredHeight -gt 0) {
+        [Math]::Min($PreferredHeight, $availableHeight)
+    } else {
+        [Math]::Min(760, $availableHeight)
+    }
 
     $candidates = @(
         [pscustomobject]@{ X = $selection.Right + $padding; Y = $selection.Top; Priority = 0 },
@@ -1368,6 +2110,28 @@ function Set-ResultPane {
         }
     }
     $ResultState.ActivePane = $Kind
+    if ($Kind -eq 'words' -and $null -ne $ResultState.WordPanel -and
+        -not $ResultState.WordPanel.IsDisposed) {
+        if ($null -ne $ResultState.Form -and -not $ResultState.Form.IsDisposed) {
+            $ResultState.Form.PerformLayout()
+        }
+        $ResultState.WordPanel.CreateControl()
+        foreach ($row in $ResultState.WordTagRows.ToArray()) {
+            if ($null -eq $row -or $null -eq $row.Layout -or $row.Layout.IsDisposed) {
+                continue
+            }
+            $row.Layout.CreateControl()
+            foreach ($tag in $row.Layout.Controls) {
+                if ($null -ne $tag -and -not $tag.IsDisposed) {
+                    $tag.CreateControl()
+                }
+            }
+            $row.Layout.Visible = $true
+        }
+        $ResultState.WordPanel.PerformLayout()
+        Refresh-ResultWordTagPositions -ResultState $ResultState
+        Queue-ResultWordTagPositionRefresh -ResultState $ResultState
+    }
 }
 
 function New-CollapsibleResultSection {
@@ -1694,25 +2458,76 @@ function Get-WordLookupData {
             $dictionarySource = ''
             $dictionaryAttribution = ''
             $dictionaryHeadword = ''
+            $dictionaryReading = ''
         } else {
-            $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'word') -MaximumLength 300
-            $phonetic = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'phonetic') -MaximumLength 300
-            $partOfSpeech = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'partOfSpeech') -MaximumLength 200
-            $definitionEn = Limit-DisplayText -Value (Get-ObjectProperty $entry 'definitionEn') -MaximumLength 2000
-            $dictionarySource = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionarySource') -MaximumLength 2000
-            $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryAttribution') -MaximumLength 2000
-            $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'dictionaryHeadword') -MaximumLength 300
+            $word = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('word', 'Word')
+            ) -MaximumLength 300
+            $phonetic = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('phonetic', 'Phonetic')
+            ) -MaximumLength 300
+            $partOfSpeech = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('partOfSpeech', 'PartOfSpeech')
+            ) -MaximumLength 200
+            $definitionEn = Limit-DisplayText -Value (
+                Get-ObjectPropertyAny $entry @('definitionEn', 'DefinitionEn')
+            ) -MaximumLength 2000
+            $dictionarySource = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('dictionarySource', 'DictionarySource')
+            ) -MaximumLength 2000
+            $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('dictionaryAttribution', 'DictionaryAttribution')
+            ) -MaximumLength 2000
+            $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('dictionaryHeadword', 'DictionaryHeadword')
+            ) -MaximumLength 300
+            $dictionaryReading = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $entry @('dictionaryReading', 'DictionaryReading')
+            ) -MaximumLength 300
             $meanings = @()
-            foreach ($meaning in @(Get-ResultArrayProperty $entry 'meaningsZh')) {
+            foreach ($meaning in @(
+                Get-ObjectPropertyAny $entry @('meaningsZh', 'MeaningsZh')
+            )) {
                 $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
                 if (-not [string]::IsNullOrWhiteSpace($meaningText)) { $meanings += $meaningText.Trim() }
                 if ($meanings.Count -ge 20) { break }
             }
             $modelMeanings = @()
-            foreach ($meaning in @(Get-ResultArrayProperty $entry 'modelMeaningsZh')) {
+            foreach ($meaning in @(
+                Get-ObjectPropertyAny $entry @(
+                    'modelMeaningsZh', 'ModelMeaningsZh',
+                    'contextMeaningZh', 'ContextMeaningZh',
+                    'contextMeaningsZh', 'ContextMeaningsZh'
+                )
+            )) {
                 $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 1000
                 if (-not [string]::IsNullOrWhiteSpace($meaningText)) { $modelMeanings += $meaningText.Trim() }
                 if ($modelMeanings.Count -ge 4) { break }
+            }
+            if ([string]::IsNullOrWhiteSpace($dictionarySource) -and
+                [string]::IsNullOrWhiteSpace($dictionaryHeadword)) {
+                if ($modelMeanings.Count -eq 0 -and $meanings.Count -gt 0) {
+                    # A model-only lookup response may use meaningsZh as the
+                    # contextual meaning when no dictionary record exists.
+                    $modelMeanings = @($meanings)
+                    $meanings = @()
+                } elseif ($modelMeanings.Count -gt 0 -and $meanings.Count -gt 0) {
+                    $contextKeys = @{}
+                    foreach ($modelMeaning in $modelMeanings) {
+                        $contextKey = ConvertTo-SafeSingleLineText -Value $modelMeaning -MaximumLength 1000
+                        if (-not [string]::IsNullOrWhiteSpace($contextKey)) {
+                            $contextKeys[$contextKey.ToLowerInvariant()] = $true
+                        }
+                    }
+                    $meanings = @(
+                        $meanings |
+                            Where-Object {
+                                $meaningKey = ConvertTo-SafeSingleLineText -Value $_ -MaximumLength 4000
+                                [string]::IsNullOrWhiteSpace($meaningKey) -or
+                                    -not $contextKeys.ContainsKey($meaningKey.ToLowerInvariant())
+                            }
+                    )
+                }
             }
         }
         $key = ConvertTo-WordLookupKey -Text $word
@@ -1723,7 +2538,9 @@ function Get-WordLookupData {
             MeaningsZh = @($meanings); ModelMeaningsZh = @($modelMeanings)
             DefinitionEn = $definitionEn; DictionarySource = $dictionarySource
             DictionaryAttribution = $dictionaryAttribution
-            DictionaryHeadword = $dictionaryHeadword; LookupKey = $key
+            DictionaryHeadword = $dictionaryHeadword
+            DictionaryReading = $dictionaryReading
+            LookupKey = $key
         }
         [void]$items.Add($item)
         $lookup[$key] = $item
@@ -1751,56 +2568,145 @@ function Get-WordSourceNames {
     return $names.ToArray()
 }
 
-function Set-ResultWordSources {
+function Update-ResultWordTagPositions {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.WordBody -or
+        $ResultState.WordBody.IsDisposed) {
+        return
+    }
+    $body = $ResultState.WordBody
+    if (-not $body.Visible -or $body.ClientSize.Height -le 8) {
+        return
+    }
+    $text = [string]$body.Text
+    foreach ($row in $ResultState.WordTagRows.ToArray()) {
+        if ($null -eq $row -or $null -eq $row.Layout -or $row.Layout.IsDisposed) {
+            continue
+        }
+        $index = $text.IndexOf([string]$row.Anchor, [System.StringComparison]::Ordinal)
+        if ($index -lt 0) {
+            $row.Layout.Visible = $false
+            continue
+        }
+        $point = $body.GetPositionFromCharIndex($index)
+        if ($point.Y -lt 0 -or
+            $point.Y -gt ($body.ClientSize.Height - 8)) {
+            $row.Layout.Visible = $false
+            continue
+        }
+        $row.Layout.Visible = $true
+        $row.Layout.Location = [System.Drawing.Point]::new(
+            [Math]::Max(0, $point.X),
+            $point.Y + 1
+        )
+        $row.Layout.BringToFront()
+    }
+}
+
+function Set-ResultWordTags {
     param([hashtable]$ResultState, [object[]]$Entries = @())
 
-    if ($null -eq $ResultState -or $null -eq $ResultState.WordSourceLayout -or
-        $null -eq $ResultState.WordSourceFlow) {
+    if ($null -eq $ResultState -or $null -eq $ResultState.WordPanel) {
         return
     }
-    $sources = @(Get-WordSourceNames -Entries $Entries)
-    $ResultState.WordSources = $sources
-    $palette = Get-CardPalette
-    $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
-    foreach ($existingTag in @($ResultState.WordSourceFlow.Controls)) {
-        if ($null -ne $existingTag -and -not $existingTag.IsDisposed) {
-            $existingTag.Dispose()
+    foreach ($row in $ResultState.WordTagRows.ToArray()) {
+        if ($null -ne $row.Layout -and -not $row.Layout.IsDisposed) {
+            $row.Layout.Dispose()
         }
     }
-    $ResultState.WordSourceFlow.Controls.Clear()
-    if ($sources.Count -eq 0) {
-        $ResultState.WordSourceLayout.Visible = $false
-        $ResultState.WordSourceLayout.Height = 0
-        return
-    }
+    $ResultState.WordTagRows.Clear()
 
-    $ResultState.WordSourceLayout.Visible = $true
-    $ResultState.WordSourceLabel.Font = [System.Drawing.Font]::new(
-        'Segoe UI',
-        [single](8.5 * $scale),
-        [System.Drawing.FontStyle]::Regular
-    )
-    $tagHeight = 0
-    foreach ($source in $sources) {
-        $tag = [DshCapture.ResultPillTag]::new()
-        $tag.Text = $source
-        $tag.AccessibleName = '词典来源 {0}' -f $source
-        $tag.BackColor = $palette.Surface
-        $tag.FillColor = $palette.Primary
-        $tag.ForeColor = [System.Drawing.Color]::White
-        $tag.Font = [System.Drawing.Font]::new(
-            'Segoe UI Semibold',
-            [single](8.5 * $scale),
-            [System.Drawing.FontStyle]::Regular
-        )
-        $tag.FitToText()
-        $tagHeight = [Math]::Max($tagHeight, [int]$tag.Height)
-        $ResultState.WordSourceFlow.Controls.Add($tag)
+    $palette = Get-CardPalette
+    $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
+    $sourceNames = New-Object System.Collections.Generic.List[string]
+    $tagRowIndex = 0
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry -or $entry -is [string] -or $entry -is [ValueType]) {
+            continue
+        }
+        $partOfSpeech = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'PartOfSpeech'
+        ) -MaximumLength 200
+        if ([string]::IsNullOrWhiteSpace($partOfSpeech)) {
+            $partOfSpeech = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectProperty -InputObject $entry -Name 'partOfSpeech'
+            ) -MaximumLength 200
+        }
+        $source = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectProperty -InputObject $entry -Name 'DictionarySource'
+        ) -MaximumLength 200
+        if ([string]::IsNullOrWhiteSpace($source)) {
+            $source = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectProperty -InputObject $entry -Name 'dictionarySource'
+            ) -MaximumLength 200
+        }
+        if (-not [string]::IsNullOrWhiteSpace($source) -and
+            -not $sourceNames.Contains($source)) {
+            [void]$sourceNames.Add($source)
+        }
+
+        $posTags = @(Get-DictionaryPartOfSpeechTags -Text $partOfSpeech)
+        if ($posTags.Count -eq 0 -and [string]::IsNullOrWhiteSpace($source)) {
+            continue
+        }
+
+        $row = [System.Windows.Forms.FlowLayoutPanel]::new()
+        $row.AutoSize = $true
+        $row.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $row.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+        $row.WrapContents = $false
+        $row.AutoScroll = $false
+        $row.Margin = [System.Windows.Forms.Padding]::new(0)
+        $row.Padding = [System.Windows.Forms.Padding]::new(0)
+        $row.BackColor = $palette.Surface
+        foreach ($tagDefinition in @(
+            [pscustomobject]@{
+                Kind = 'partOfSpeech'
+                Text = $posTags
+                Fill = $palette.DictionaryPosFill
+                Fore = $palette.DictionaryPosText
+            },
+            [pscustomobject]@{
+                Kind = 'dictionary'
+                Text = @($source)
+                Fill = $palette.DictionarySourceFill
+                Fore = $palette.DictionarySourceText
+            }
+        )) {
+            foreach ($text in @($tagDefinition.Text)) {
+                if ([string]::IsNullOrWhiteSpace($text)) { continue }
+                $tag = [DshCapture.ResultPillTag]::new()
+                $tag.Text = $text
+                $tag.AccessibleName = if ($tagDefinition.Kind -eq 'dictionary') {
+                    '词典来源 {0}' -f $text
+                } else {
+                    '词性 {0}' -f $text
+                }
+                $tag.BackColor = $palette.Surface
+                $tag.FillColor = $tagDefinition.Fill
+                $tag.ForeColor = $tagDefinition.Fore
+                $tag.Font = [System.Drawing.Font]::new(
+                    'Segoe UI Semibold',
+                    [single](8.5 * $scale),
+                    [System.Drawing.FontStyle]::Regular
+                )
+                $tag.Margin = [System.Windows.Forms.Padding]::new(0, 0, 6, 0)
+                $tag.FitToText()
+                $row.Controls.Add($tag)
+            }
+        }
+        $ResultState.WordPanel.Controls.Add($row)
+        $row.PerformLayout()
+        $row.BringToFront()
+        [void]$ResultState.WordTagRows.Add([pscustomobject]@{
+            Anchor = [string][char](0xE000 + [Math]::Min($tagRowIndex, 0x00FF))
+            Layout = $row
+        })
+        $tagRowIndex++
     }
-    $ResultState.WordSourceLayout.Height = [Math]::Max(
-        30,
-        $tagHeight + [int][Math]::Round(8 * $scale)
-    )
+    $ResultState.WordSources = $sourceNames.ToArray()
+    Update-ResultWordTagPositions -ResultState $ResultState
 }
 
 function ConvertTo-ResultLookupSegments {
@@ -2058,55 +2964,1208 @@ function Speak-ResultPronunciation {
     }
 }
 
-function Update-WordLookupCard {
+function Test-WordLookupEntryContent {
+    param($Entry)
+
+    if ($null -eq $Entry) { return $false }
+    foreach ($name in @(
+        'Word', 'Phonetic', 'PartOfSpeech', 'DefinitionEn',
+        'DictionaryHeadword', 'DictionaryReading', 'DictionarySource'
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace([string](Get-ObjectProperty $Entry $name))) {
+            return $true
+        }
+    }
+    if (@(Get-ResultArrayProperty $Entry 'MeaningsZh').Count -gt 0 -or
+        @(Get-ResultArrayProperty $Entry 'ModelMeaningsZh').Count -gt 0) {
+        return $true
+    }
+    return $false
+}
+
+function Refresh-ResultWordTagPositions {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.WordBody -or
+        $ResultState.WordBody.IsDisposed) {
+        return
+    }
+    $ResultState.WordBody.PerformLayout()
+    if ($null -ne $ResultState.WordPanel -and
+        -not $ResultState.WordPanel.IsDisposed) {
+        $ResultState.WordPanel.PerformLayout()
+    }
+    $ResultState.WordBody.Update()
+    Update-ResultWordTagPositions -ResultState $ResultState
+}
+
+function Write-ResultWordGeometryLog {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.WordBody -or
+        $ResultState.WordBody.IsDisposed -or $null -eq $ResultState.WordTagRows) {
+        return
+    }
+    $rows = @($ResultState.WordTagRows.ToArray())
+    if ($rows.Count -eq 0) { return }
+    $bodyText = [string]$ResultState.WordBody.Text
+    $contextIndex = $bodyText.IndexOf('语境译义', [StringComparison]::Ordinal)
+    $definitionIndex = if ($contextIndex -ge 0) {
+        $nextLine = $bodyText.IndexOf("`n", $contextIndex, [StringComparison]::Ordinal)
+        if ($nextLine -ge 0) { $nextLine + 1 } else { -1 }
+    } else {
+        -1
+    }
+    if ($contextIndex -lt 0 -or $definitionIndex -lt 0) { return }
+    $tagTop = [int]::MaxValue
+    $tagBottom = 0
+    foreach ($row in $rows) {
+        if ($null -eq $row -or $null -eq $row.Layout -or $row.Layout.IsDisposed -or
+            -not $row.Layout.Visible) {
+            continue
+        }
+        $tagTop = [Math]::Min($tagTop, [int]$row.Layout.Top)
+        $tagBottom = [Math]::Max(
+            $tagBottom,
+            [int]$row.Layout.Top + [int]$row.Layout.Height
+        )
+    }
+    if ($tagTop -eq [int]::MaxValue) { return }
+    $contextTop = [int]$ResultState.WordBody.GetPositionFromCharIndex($contextIndex).Y
+    $definitionTop = [int]$ResultState.WordBody.GetPositionFromCharIndex($definitionIndex).Y
+    Write-Log -Message (
+        'Result word geometry: tagTop={0}; tagBottom={1}; contextTop={2}; definitionTop={3}.' -f
+        $tagTop, $tagBottom, $contextTop, $definitionTop
+    )
+}
+
+function Queue-ResultWordTagPositionRefresh {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.WordPanel -or
+        $ResultState.WordPanel.IsDisposed) {
+        return
+    }
+    $refresh = {
+        Refresh-ResultWordTagPositions -ResultState $ResultState
+        Write-ResultWordGeometryLog -ResultState $ResultState
+    }.GetNewClosure()
+    try {
+        [void]$ResultState.WordPanel.BeginInvoke(
+            [System.Windows.Forms.MethodInvoker]$refresh
+        )
+    } catch {
+        & $refresh
+    }
+}
+
+function Show-ResultWordLookupNotice {
     param(
         [hashtable]$ResultState,
         [string]$Query,
-        [ValidateSet('hover','selection')][string]$Mode
+        [string]$BodyText,
+        [string]$SummaryText,
+        [bool]$EnableSpeech = $false,
+        [switch]$PreserveView
     )
-    $queryText = ConvertTo-SafeSingleLineText -Value $Query -MaximumLength 300
-    if ([string]::IsNullOrWhiteSpace($queryText)) { return $null }
-    $entry = Resolve-WordLookupEntry -Lookup $ResultState.WordLookup -Query $queryText
-    if ($null -ne $entry) {
-        $bodyText = ConvertTo-WordCardText -Entries @($entry) -OmitSourceLabels
-        $summaryText = '单词释义 · {0}' -f $entry.Word
-        $matched = $true
-        $ResultState.CurrentSpeechText = if (
-            [string]$ResultState.SourceLanguage -eq 'ja' -and
-            -not [string]::IsNullOrWhiteSpace([string]$entry.Phonetic)
-        ) {
-            [string]$entry.Phonetic
-        } else {
-            [string]$entry.Word
-        }
-        Set-ResultWordSources -ResultState $ResultState -Entries @($entry)
+
+    $wordBody = $ResultState.WordBody
+    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
+    $ResultState.WordRichText = $BodyText
+    $ResultState.WordRenderEntries = @()
+    $ResultState.CurrentSpeechText = if ($EnableSpeech) { $Query } else { '' }
+    if ($null -ne $ResultState.SpeakButton) {
+        $ResultState.SpeakButton.Enabled = $EnableSpeech -and
+            -not [string]::IsNullOrWhiteSpace($Query)
+    }
+    $wordBody.Text = $BodyText
+    $wordBody.SelectionStart = 0
+    $wordBody.SelectionLength = 0
+    $wordBody.ScrollToCaret()
+    if (-not $PreserveView) {
+        Set-ResultPane -ResultState $ResultState -Kind 'words'
+    }
+    Set-ResultWordTags -ResultState $ResultState -Entries @()
+    Refresh-ResultWordTagPositions -ResultState $ResultState
+    Queue-ResultWordTagPositionRefresh -ResultState $ResultState
+    Write-Log -Message (
+        'Result word lookup for {0}: matched=False; summary={1}; renderedChars={2}; section=words.' -f
+        $ResultState.Id, $SummaryText, $wordBody.TextLength
+    )
+    return $wordBody
+}
+
+function Show-ResultWordLookupEntry {
+    param(
+        [hashtable]$ResultState,
+        $Entry,
+        [string]$Query,
+        [string]$Mode = 'lookup',
+        [string]$ContextOverride = '',
+        [switch]$SkipLog,
+        [switch]$PreserveView
+    )
+
+    $entryData = Get-WordLookupData -Entries @($Entry) -MaximumEntries 1
+    if ($entryData.Count -eq 0) {
+        return Show-ResultWordLookupNotice `
+            -ResultState $ResultState `
+            -Query $Query `
+            -BodyText ('未找到“{0}”的语境释义。可换个词语或缩短选区。' -f $Query) `
+            -SummaryText '单词释义 · 未找到' `
+            -EnableSpeech $true
+    }
+
+    $resolvedEntry = $entryData.Entries[0]
+    $renderEntry = $resolvedEntry
+    if (-not [string]::IsNullOrWhiteSpace($ContextOverride)) {
+        $renderEntry = $resolvedEntry.PSObject.Copy()
+        $renderEntry.ModelMeaningsZh = @($ContextOverride)
+    }
+    $wordBody = $ResultState.WordBody
+    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
+    $preservedSelectionStart = [int]$wordBody.SelectionStart
+    $preservedSelectionLength = [int]$wordBody.SelectionLength
+    $preservedSelectedText = [string]$wordBody.SelectedText
+    $preservedScroll = $null
+    if ($PreserveView -and $wordBody.IsHandleCreated) {
+        $preservedScroll = [DshCapture.NativeMethods]::GetRichTextScrollPosition(
+            $wordBody.Handle
+        )
+    }
+    $bodyText = ConvertTo-WordCardText -Entries @($renderEntry) -OmitSourceLabels
+    $summaryText = '单词释义 · {0}' -f $resolvedEntry.Word
+    $ResultState.WordRichText = $bodyText
+    $ResultState.WordRenderEntries = @($renderEntry)
+    $ResultState.CurrentSpeechText = if (
+        [string]$ResultState.SourceLanguage -eq 'ja' -and
+        -not [string]::IsNullOrWhiteSpace([string]$resolvedEntry.Phonetic)
+    ) {
+        [string]$resolvedEntry.Phonetic
     } else {
-        $bodyText = @('◆ 未找到匹配词条', '', ('未在结构化词表中找到“{0}”。' -f $queryText), '', '可继续悬停或将鼠标拖过原文中的其他单词和短语。') -join [Environment]::NewLine
-        $summaryText = '单词释义 · 未找到'
-        $matched = $false
-        $ResultState.CurrentSpeechText = $queryText
-        Set-ResultWordSources -ResultState $ResultState -Entries @()
+        [string]$resolvedEntry.Word
     }
     if ($null -ne $ResultState.SpeakButton) {
         $ResultState.SpeakButton.Enabled =
             -not [string]::IsNullOrWhiteSpace([string]$ResultState.CurrentSpeechText)
     }
-    $wordBody = $ResultState.WordBody
-    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $null }
     $scale = [Math]::Min(1.6, [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0))
-    $ResultState.WordRichText = $bodyText
-    $wordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $bodyText -Scale $scale
-    $wordBody.SelectionStart = 0
-    $wordBody.SelectionLength = 0
-    $wordBody.ScrollToCaret()
-    Set-ResultPane -ResultState $ResultState -Kind 'words'
-    $renderedText = [string]$wordBody.Text
-    Write-Log -Message (
-        'Result word lookup for {0}: mode={1}; matched={2}; summary={3}; renderedChars={4}; renderedHasMiss={5}; section=words.' -f
-        $ResultState.Id, $Mode, $matched, $summaryText, $renderedText.Length,
-        $renderedText.Contains('未找到匹配词条')
-    )
+    $wordBody.Rtf = ConvertTo-WordCardRtf `
+        -Entries @($renderEntry) `
+        -Scale $scale `
+        -SourceLanguage ([string]$ResultState.SourceLanguage)
+    if ($PreserveView) {
+        $restoredSelectionStart = if (
+            -not [string]::IsNullOrEmpty($preservedSelectedText)
+        ) {
+            ([string]$wordBody.Text).IndexOf(
+                $preservedSelectedText,
+                [System.StringComparison]::Ordinal
+            )
+        } else {
+            -1
+        }
+        if ($restoredSelectionStart -lt 0) {
+            $restoredSelectionStart = [Math]::Min(
+                $preservedSelectionStart,
+                $wordBody.TextLength
+            )
+        }
+        $wordBody.SelectionStart = $restoredSelectionStart
+        $wordBody.SelectionLength = [Math]::Min(
+            $preservedSelectionLength,
+            $wordBody.TextLength - $wordBody.SelectionStart
+        )
+    } else {
+        $wordBody.SelectionStart = 0
+        $wordBody.SelectionLength = 0
+        $wordBody.ScrollToCaret()
+        Set-ResultPane -ResultState $ResultState -Kind 'words'
+    }
+    $wordBody.PerformLayout()
+    $ResultState.WordPanel.PerformLayout()
+    $wordBody.Update()
+    Set-ResultWordTags -ResultState $ResultState -Entries @($resolvedEntry)
+    Refresh-ResultWordTagPositions -ResultState $ResultState
+    if ($PreserveView -and $null -ne $preservedScroll -and
+        $wordBody.IsHandleCreated) {
+        [DshCapture.NativeMethods]::SetRichTextScrollPosition(
+            $wordBody.Handle,
+            $preservedScroll.X,
+            $preservedScroll.Y
+        )
+    }
+    Queue-ResultWordTagPositionRefresh -ResultState $ResultState
+    if (-not $SkipLog) {
+        $logMode = [regex]::Replace([string]$Mode, '-(?:cache|async|fallback)$', '')
+        Write-Log -Message (
+            'Result word lookup for {0}: mode={1}; matched=True; summary={2}; renderedChars={3}; section=words.' -f
+            $ResultState.Id, $logMode, $summaryText, $wordBody.TextLength
+        )
+    }
     return $wordBody
+}
+
+function Get-ResultCachedWordLookup {
+    param([hashtable]$ResultState, [string]$LookupKey)
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.LookupCache -or
+        [string]::IsNullOrWhiteSpace($LookupKey) -or
+        -not $ResultState.LookupCache.ContainsKey($LookupKey)) {
+        return $null
+    }
+    return $ResultState.LookupCache[$LookupKey]
+}
+
+function Get-ResultLookupFailureDetails {
+    param([System.Exception]$Exception)
+
+    $statusCode = 0
+    $responseBody = ''
+    $webException = $null
+    $current = $Exception
+    for ($depth = 0; $depth -lt 8 -and $null -ne $current; $depth++) {
+        if ($current -is [System.Net.WebException]) {
+            $webException = $current
+            break
+        }
+        $current = $current.InnerException
+    }
+    if ($null -ne $webException -and $null -ne $webException.Response) {
+        try {
+            $statusCode = [int]$webException.Response.StatusCode
+            $responseStream = $webException.Response.GetResponseStream()
+            if ($null -ne $responseStream) {
+                $reader = [System.IO.StreamReader]::new(
+                    $responseStream,
+                    $script:Utf8NoBom,
+                    $true
+                )
+                try {
+                    $responseBody = $reader.ReadToEnd()
+                } finally {
+                    $reader.Dispose()
+                }
+            }
+        } catch {
+            $responseBody = ''
+        }
+    }
+
+    $message = ''
+    if (-not [string]::IsNullOrWhiteSpace($responseBody)) {
+        try {
+            $payload = ConvertFrom-Json -InputObject $responseBody
+            $message = ConvertTo-SafeSingleLineText -Value (
+                Get-ObjectPropertyAny $payload @(
+                    'error', 'message', 'detail', 'error.message'
+                )
+            ) -MaximumLength 1000
+        } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($message) -and $null -ne $webException) {
+        $message = ConvertTo-SafeSingleLineText -Value $webException.Message -MaximumLength 1000
+    }
+    if ([string]::IsNullOrWhiteSpace($message) -and $null -ne $Exception) {
+        $message = ConvertTo-SafeSingleLineText -Value $Exception.Message -MaximumLength 1000
+    }
+    if ([string]::IsNullOrWhiteSpace($message)) {
+        $message = '单词查询请求失败。'
+    }
+    return [pscustomobject]@{
+        Message    = $message
+        StatusCode = $statusCode
+        Body       = $responseBody
+    }
+}
+
+function Cancel-ResultWordLookups {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState) { return }
+    $generation = if ($ResultState.ContainsKey('LookupGeneration')) {
+        [int]$ResultState.LookupGeneration
+    } else {
+        0
+    }
+    $ResultState.LookupGeneration = $generation + 1
+    $ResultState.ActiveLookupKey = ''
+    if ($ResultState.ContainsKey('LookupPending') -and
+        $null -ne $ResultState.LookupPending) {
+        foreach ($pendingLookup in @($ResultState.LookupPending.Values)) {
+            if ($null -eq $pendingLookup) { continue }
+            if ($null -ne $pendingLookup.Client) {
+                try { $pendingLookup.Client.CancelAsync() } catch {}
+                try { $pendingLookup.Client.Dispose() } catch {}
+            }
+        }
+        $ResultState.LookupPending.Clear()
+    }
+    if ($ResultState.ContainsKey('ProgressiveLookups') -and
+        $null -ne $ResultState.ProgressiveLookups) {
+        $ResultState.ProgressiveLookups.Clear()
+    }
+    if ($ResultState.ContainsKey('LookupRequestTimer') -and
+        $null -ne $ResultState.LookupRequestTimer) {
+        $ResultState.LookupRequestTimer.Stop()
+    }
+}
+
+function Get-ResultLookupEllipsisText {
+    param(
+        [hashtable]$ResultState,
+        [string]$Prefix = '正在查询语境释义'
+    )
+
+    $frame = [Math]::Max(1, [int]$ResultState.LookupEllipsisFrame)
+    return $Prefix + ('.' * $frame)
+}
+
+function Show-ResultWordLookupLoading {
+    param(
+        [hashtable]$ResultState,
+        [string]$Query,
+        [string]$Prefix = '正在查询语境释义',
+        [switch]$SkipLog,
+        [switch]$PreserveView
+    )
+
+    $loadingText = Get-ResultLookupEllipsisText -ResultState $ResultState -Prefix $Prefix
+    $text = '{0}{1}{2}' -f $Query, [Environment]::NewLine, $loadingText
+    $wordBody = $ResultState.WordBody
+    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return }
+    $ResultState.WordRichText = $text
+    $ResultState.WordRenderEntries = @()
+    $ResultState.CurrentSpeechText = ''
+    if ($null -ne $ResultState.SpeakButton) {
+        $ResultState.SpeakButton.Enabled = $false
+    }
+    $wordBody.Text = $text
+    Set-ResultWordTags -ResultState $ResultState -Entries @()
+    if (-not $PreserveView) {
+        Set-ResultPane -ResultState $ResultState -Kind 'words'
+    }
+    if (-not $SkipLog) {
+        Write-Log -Message (
+            'Result word lookup pending for {0}: rendering={1}.' -f
+            $Query, $loadingText
+        )
+    }
+}
+
+function Get-ResultLookupPendingKey {
+    param([string]$LookupKey, [ValidateSet('dictionary', 'model')][string]$Kind)
+
+    return ('{0}|{1}' -f $LookupKey, $Kind)
+}
+
+function Remove-ResultLookupPendingRequest {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [ValidateSet('dictionary', 'model')][string]$Kind
+    )
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.LookupPending) {
+        return $false
+    }
+    $pendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind $Kind
+    if (-not $ResultState.LookupPending.ContainsKey($pendingKey)) {
+        return $false
+    }
+    $pending = $ResultState.LookupPending[$pendingKey]
+    $ResultState.LookupPending.Remove($pendingKey)
+    if ($null -ne $pending -and $null -ne $pending.Client) {
+        try { $pending.Client.CancelAsync() } catch {}
+        try { $pending.Client.Dispose() } catch {}
+    }
+    return $true
+}
+
+function Start-ResultDictionaryRefresh {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [string]$Query
+    )
+
+    if ($null -eq $ResultState -or [string]::IsNullOrWhiteSpace($LookupKey) -or
+        [string]::IsNullOrWhiteSpace([string]$ResultState.LookupUrl) -or
+        $ResultState.DictionaryLookupCache.ContainsKey($LookupKey)) {
+        return $false
+    }
+    $pendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind 'dictionary'
+    if ($ResultState.LookupPending.ContainsKey($pendingKey)) {
+        return $false
+    }
+    $lookupUri = $null
+    if (-not [System.Uri]::TryCreate(
+        [string]$ResultState.LookupUrl,
+        [System.UriKind]::Absolute,
+        [ref]$lookupUri
+    ) -or $lookupUri.Scheme -notin @('http', 'https')) {
+        return $false
+    }
+    $payload = [ordered]@{
+        text           = $Query
+        sourceLanguage = [string]$ResultState.SourceLanguage
+        dictionaryOnly = $true
+    } | ConvertTo-Json -Compress -Depth 4
+    $client = [System.Net.WebClient]::new()
+    $client.Encoding = $script:Utf8NoBom
+    $client.Proxy = $null
+    $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
+    $client.Headers['Accept'] = 'application/json'
+    try {
+        $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
+    } catch {
+        $client.Dispose()
+        Write-Log -Level WARN -Message (
+            'Unable to start dictionary refresh for {0}.' -f $Query
+        ) -Exception $_.Exception
+        return $false
+    }
+    $progressive = Get-ResultProgressiveLookupState `
+        -ResultState $ResultState -LookupKey $LookupKey -Query $Query
+    $progressive.DictionaryResolved = $false
+    $progressive.DictionaryFailure = ''
+    $progressive.WordViewShown = $true
+    $ResultState.LookupPending[$pendingKey] = [pscustomobject]@{
+        Key        = $pendingKey
+        LookupKey  = $LookupKey
+        Query      = $Query
+        Mode       = 'dictionary-refresh'
+        Kind       = 'dictionary'
+        Client     = $client
+        Task       = $task
+        StartedAt  = [DateTime]::UtcNow
+        Generation = [int]$ResultState.LookupGeneration
+    }
+    $ResultState.LookupRequestTimer.Start()
+    Write-Log -Message (
+        'Started dictionary refresh for cached model-only lookup {0}.' -f $Query
+    )
+    return $true
+}
+
+function Test-ResultDictionaryData {
+    param($Entry)
+
+    if ($null -eq $Entry) { return $false }
+    foreach ($propertyName in @(
+        'DictionarySource', 'DictionaryHeadword', 'DictionaryAttribution'
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace(
+            [string](Get-ObjectProperty $Entry $propertyName)
+        )) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Merge-ResultWordEntries {
+    param($ModelEntry, $DictionaryEntry)
+
+    if ($null -eq $ModelEntry) { return $DictionaryEntry }
+    if ($null -eq $DictionaryEntry) { return $ModelEntry }
+
+    $dictionaryMeanings = @(
+        Get-ResultArrayProperty $DictionaryEntry 'MeaningsZh'
+    )
+    $modelMeanings = @(
+        Get-ResultArrayProperty $ModelEntry 'ModelMeaningsZh'
+    )
+    $dictionaryPhonetic = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'Phonetic'
+    ) -MaximumLength 300
+    $modelPhonetic = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $ModelEntry 'Phonetic'
+    ) -MaximumLength 300
+    $dictionaryPartOfSpeech = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'PartOfSpeech'
+    ) -MaximumLength 200
+    $modelPartOfSpeech = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $ModelEntry 'PartOfSpeech'
+    ) -MaximumLength 200
+    $dictionaryDefinition = Limit-DisplayText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DefinitionEn'
+    ) -MaximumLength 2000
+    $modelDefinition = Limit-DisplayText -Value (
+        Get-ObjectProperty $ModelEntry 'DefinitionEn'
+    ) -MaximumLength 2000
+    $dictionarySource = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionarySource'
+    ) -MaximumLength 2000
+    $dictionaryAttribution = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionaryAttribution'
+    ) -MaximumLength 2000
+    $dictionaryHeadword = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionaryHeadword'
+    ) -MaximumLength 300
+    $dictionaryReading = ConvertTo-SafeSingleLineText -Value (
+        Get-ObjectProperty $DictionaryEntry 'DictionaryReading'
+    ) -MaximumLength 300
+
+    return [pscustomobject]@{
+        Word                 = [string]$ModelEntry.Word
+        Phonetic             = if ([string]::IsNullOrWhiteSpace($dictionaryPhonetic)) {
+            $modelPhonetic
+        } else {
+            $dictionaryPhonetic
+        }
+        PartOfSpeech         = if ([string]::IsNullOrWhiteSpace($dictionaryPartOfSpeech)) {
+            $modelPartOfSpeech
+        } else {
+            $dictionaryPartOfSpeech
+        }
+        MeaningsZh           = @($dictionaryMeanings)
+        ModelMeaningsZh      = @($modelMeanings)
+        DefinitionEn         = if ([string]::IsNullOrWhiteSpace($dictionaryDefinition)) {
+            $modelDefinition
+        } else {
+            $dictionaryDefinition
+        }
+        DictionarySource     = $dictionarySource
+        DictionaryAttribution = $dictionaryAttribution
+        DictionaryHeadword   = $dictionaryHeadword
+        DictionaryReading    = $dictionaryReading
+        LookupKey            = [string]$ModelEntry.LookupKey
+    }
+}
+
+function Get-ResultProgressiveLookupState {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [string]$Query
+    )
+
+    if (-not $ResultState.ProgressiveLookups.ContainsKey($LookupKey)) {
+        $dictionaryResolved = $ResultState.DictionaryLookupCache.ContainsKey($LookupKey)
+        $dictionaryEntry = if ($dictionaryResolved) {
+            $ResultState.DictionaryLookupCache[$LookupKey]
+        } else {
+            $null
+        }
+        $ResultState.ProgressiveLookups[$LookupKey] = [pscustomobject]@{
+            LookupKey           = $LookupKey
+            Query               = $Query
+            DictionaryResolved  = $dictionaryResolved
+            DictionaryEntry     = $dictionaryEntry
+            DictionaryFailure   = ''
+            ModelFailure        = ''
+            WordViewShown       = $false
+            DictionaryRendered  = $false
+        }
+    }
+    return $ResultState.ProgressiveLookups[$LookupKey]
+}
+
+function Update-ResultProgressiveLoadingText {
+    param(
+        [hashtable]$ResultState,
+        [string]$Prefix = '正在查询语境释义'
+    )
+
+    $wordBody = $ResultState.WordBody
+    if ($null -eq $wordBody -or $wordBody.IsDisposed) { return $false }
+    $loadingText = Get-ResultLookupEllipsisText -ResultState $ResultState -Prefix $Prefix
+    $match = [regex]::Match(
+        [string]$wordBody.Text,
+        ([regex]::Escape($Prefix) + '\.*')
+    )
+    if (-not $match.Success) { return $false }
+    $selectionStart = [int]$wordBody.SelectionStart
+    $selectionLength = [int]$wordBody.SelectionLength
+    $selectedText = [string]$wordBody.SelectedText
+    $scroll = if ($wordBody.IsHandleCreated) {
+        [DshCapture.NativeMethods]::GetRichTextScrollPosition($wordBody.Handle)
+    } else {
+        $null
+    }
+    $wordBody.Select($match.Index, $match.Length)
+    $wordBody.SelectedText = $loadingText
+    $restoredStart = if (-not [string]::IsNullOrEmpty($selectedText)) {
+        ([string]$wordBody.Text).IndexOf(
+            $selectedText,
+            [System.StringComparison]::Ordinal
+        )
+    } else {
+        -1
+    }
+    if ($restoredStart -lt 0) {
+        $restoredStart = [Math]::Min($selectionStart, $wordBody.TextLength)
+    }
+    $wordBody.SelectionStart = $restoredStart
+    $wordBody.SelectionLength = [Math]::Min(
+        $selectionLength,
+        $wordBody.TextLength - $wordBody.SelectionStart
+    )
+    if ($null -ne $scroll -and $wordBody.IsHandleCreated) {
+        [DshCapture.NativeMethods]::SetRichTextScrollPosition(
+            $wordBody.Handle,
+            $scroll.X,
+            $scroll.Y
+        )
+    }
+    return $true
+}
+
+function Update-ResultProgressiveWordLookup {
+    param(
+        [hashtable]$ResultState,
+        [string]$LookupKey,
+        [switch]$AnimateOnly
+    )
+
+    if ($null -eq $ResultState -or [string]$ResultState.ActiveLookupKey -ne $LookupKey -or
+        -not $ResultState.ProgressiveLookups.ContainsKey($LookupKey)) {
+        return
+    }
+    if ($ResultState.LookupCache.ContainsKey($LookupKey)) { return }
+    $progressive = $ResultState.ProgressiveLookups[$LookupKey]
+    $modelPendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind 'model'
+    $dictionaryPendingKey = Get-ResultLookupPendingKey -LookupKey $LookupKey -Kind 'dictionary'
+    $modelPending = $ResultState.LookupPending.ContainsKey($modelPendingKey)
+    $dictionaryPending = $ResultState.LookupPending.ContainsKey($dictionaryPendingKey)
+
+    if ($null -ne $progressive.DictionaryEntry) {
+        if ($AnimateOnly -and $progressive.WordViewShown -and
+            $progressive.DictionaryRendered -and $modelPending -and
+            (Update-ResultProgressiveLoadingText -ResultState $ResultState)) {
+            return
+        }
+        $contextText = if ($modelPending) {
+            Get-ResultLookupEllipsisText -ResultState $ResultState
+        } elseif (-not [string]::IsNullOrWhiteSpace([string]$progressive.ModelFailure)) {
+            '语境释义加载失败：' + [string]$progressive.ModelFailure
+        } else {
+            '语境释义暂不可用。'
+        }
+        [void](Show-ResultWordLookupEntry `
+            -ResultState $ResultState `
+            -Entry $progressive.DictionaryEntry `
+            -Query $progressive.Query `
+            -Mode 'dictionary-progressive' `
+            -ContextOverride $contextText `
+            -SkipLog `
+            -PreserveView:([bool]$progressive.WordViewShown -or
+                [string]$ResultState.ActivePane -ne 'words'))
+        $progressive.WordViewShown = $true
+        $progressive.DictionaryRendered = $true
+        return
+    }
+
+    if ($modelPending -or $dictionaryPending) {
+        $prefix = if ($modelPending) {
+            '正在查询语境释义'
+        } else {
+            '正在读取词典'
+        }
+        Show-ResultWordLookupLoading `
+            -ResultState $ResultState `
+            -Query $progressive.Query `
+            -Prefix $prefix `
+            -SkipLog `
+            -PreserveView:$([bool]$progressive.WordViewShown)
+        $progressive.WordViewShown = $true
+        return
+    }
+
+    $failureText = if (-not [string]::IsNullOrWhiteSpace([string]$progressive.ModelFailure)) {
+        '语境释义加载失败：' + [string]$progressive.ModelFailure
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$progressive.DictionaryFailure)) {
+        '词典查询失败：' + [string]$progressive.DictionaryFailure
+    } else {
+        ('未找到“{0}”的词典释义或语境释义。' -f $progressive.Query)
+    }
+    [void](Show-ResultWordLookupNotice `
+        -ResultState $ResultState `
+        -Query $progressive.Query `
+        -BodyText $failureText `
+        -SummaryText '单词释义 · 查询失败' `
+        -EnableSpeech $true `
+        -PreserveView:([bool]$progressive.WordViewShown -or
+            [string]$ResultState.ActivePane -ne 'words'))
+    $progressive.WordViewShown = $true
+}
+
+function Update-ResultLookupAnimation {
+    param([hashtable]$ResultState)
+
+    if ($null -eq $ResultState -or [string]::IsNullOrWhiteSpace(
+        [string]$ResultState.ActiveLookupKey
+    ) -or [string]$ResultState.ActivePane -ne 'words') {
+        return
+    }
+    $lookupKey = [string]$ResultState.ActiveLookupKey
+    $modelPendingKey = Get-ResultLookupPendingKey -LookupKey $lookupKey -Kind 'model'
+    if (-not $ResultState.LookupPending.ContainsKey($modelPendingKey) -or
+        $ResultState.LookupCache.ContainsKey($lookupKey)) {
+        return
+    }
+    if (([DateTime]::UtcNow - [DateTime]$ResultState.LookupAnimationAt).TotalMilliseconds -lt 260) {
+        return
+    }
+    $ResultState.LookupEllipsisFrame = ([int]$ResultState.LookupEllipsisFrame % 3) + 1
+    $ResultState.LookupAnimationAt = [DateTime]::UtcNow
+    Update-ResultProgressiveWordLookup `
+        -ResultState $ResultState -LookupKey $lookupKey -AnimateOnly
+}
+
+function Complete-ResultLocalWordLookup {
+    param(
+        [hashtable]$ResultState,
+        [string]$Query,
+        [string]$Mode
+    )
+
+    $entry = Resolve-WordLookupEntry -Lookup $ResultState.WordLookup -Query $Query
+    if ($null -ne $entry -and (Test-WordLookupEntryContent -Entry $entry)) {
+        return Show-ResultWordLookupEntry `
+            -ResultState $ResultState -Entry $entry -Query $Query -Mode $Mode
+    }
+    return Show-ResultWordLookupNotice `
+        -ResultState $ResultState `
+        -Query $Query `
+        -BodyText ('未找到“{0}”的语境释义。可换个词语或缩短选区。' -f $Query) `
+        -SummaryText '单词释义 · 未找到' `
+        -EnableSpeech $true
+}
+
+function Start-ResultWordLookup {
+    param(
+        [hashtable]$ResultState,
+        [string]$Query,
+        [ValidateSet('hover', 'selection')]
+        [string]$Mode
+    )
+
+    $queryText = ConvertTo-SafeSingleLineText -Value $Query -MaximumLength 300
+    if ([string]::IsNullOrWhiteSpace($queryText)) { return $null }
+    $lookupKey = ConvertTo-WordLookupKey -Text $queryText
+    if ([string]::IsNullOrWhiteSpace($lookupKey)) {
+        $ResultState.ActiveLookupKey = ''
+        return Complete-ResultLocalWordLookup `
+            -ResultState $ResultState -Query $queryText -Mode $Mode
+    }
+
+    # A cached or local result is still the newest visible selection. Mark it
+    # before returning so an older in-flight lookup cannot replace it later.
+    $ResultState.ActiveLookupKey = $lookupKey
+    if ($ResultState.LookupCache.ContainsKey($lookupKey)) {
+        $cachedEntry = Get-ResultCachedWordLookup `
+            -ResultState $ResultState -LookupKey $lookupKey
+        if ($null -eq $cachedEntry) {
+            return Show-ResultWordLookupNotice `
+                -ResultState $ResultState `
+                -Query $queryText `
+                -BodyText ('未找到“{0}”的语境释义。可换个词语或缩短选区。' -f $queryText) `
+                -SummaryText '单词释义 · 未找到' `
+                -EnableSpeech $true
+        }
+        $shown = Show-ResultWordLookupEntry `
+            -ResultState $ResultState -Entry $cachedEntry -Query $queryText -Mode ($Mode + '-cache')
+        if (-not (Test-ResultDictionaryData -Entry $cachedEntry)) {
+            [void](Start-ResultDictionaryRefresh `
+                -ResultState $ResultState -LookupKey $lookupKey -Query $queryText)
+        }
+        return $shown
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$ResultState.LookupUrl)) {
+        return Complete-ResultLocalWordLookup `
+            -ResultState $ResultState -Query $queryText -Mode $Mode
+    }
+
+    $dictionaryPendingKey = Get-ResultLookupPendingKey -LookupKey $lookupKey -Kind 'dictionary'
+    $modelPendingKey = Get-ResultLookupPendingKey -LookupKey $lookupKey -Kind 'model'
+    $progressive = Get-ResultProgressiveLookupState `
+        -ResultState $ResultState -LookupKey $lookupKey -Query $queryText
+    if ($ResultState.LookupPending.ContainsKey($dictionaryPendingKey) -or
+        $ResultState.LookupPending.ContainsKey($modelPendingKey)) {
+        Update-ResultProgressiveWordLookup `
+            -ResultState $ResultState -LookupKey $lookupKey
+        $ResultState.LookupRequestTimer.Start()
+        return $null
+    }
+
+    $lookupUri = $null
+    if (-not [System.Uri]::TryCreate(
+        [string]$ResultState.LookupUrl,
+        [System.UriKind]::Absolute,
+        [ref]$lookupUri
+    ) -or $lookupUri.Scheme -notin @('http', 'https')) {
+        Write-Log -Level WARN -Message (
+            'Result lookup URL is not an absolute HTTP endpoint; using preloaded lookupWords fallback.'
+        )
+        return Complete-ResultLocalWordLookup `
+            -ResultState $ResultState -Query $queryText -Mode $Mode
+    }
+
+    $basePayload = [ordered]@{
+        text           = $queryText
+        context        = Limit-DisplayText -Value $ResultState.OriginalBody.Text -MaximumLength 200000
+        sourceLanguage = [string]$ResultState.SourceLanguage
+        provider       = [string]$ResultState.SelectedAnalysisProvider
+        model          = [string]$ResultState.SelectedAnalysisModel
+    }
+    $requestDefinitions = New-Object System.Collections.Generic.List[object]
+    if (-not $ResultState.DictionaryLookupCache.ContainsKey($lookupKey)) {
+        [void]$requestDefinitions.Add([pscustomobject]@{
+            Kind = 'dictionary'
+            PendingKey = $dictionaryPendingKey
+        })
+    }
+    [void]$requestDefinitions.Add([pscustomobject]@{
+        Kind = 'model'
+        PendingKey = $modelPendingKey
+    })
+    $progressive.ModelFailure = ''
+    $startedCount = 0
+    foreach ($requestDefinition in $requestDefinitions) {
+        if ($requestDefinition.Kind -eq 'dictionary') {
+            $payloadObject = [ordered]@{
+                text           = $queryText
+                sourceLanguage = [string]$ResultState.SourceLanguage
+                dictionaryOnly = $true
+            }
+        } else {
+            $payloadObject = [ordered]@{}
+            foreach ($entry in $basePayload.GetEnumerator()) {
+                $payloadObject[$entry.Key] = $entry.Value
+            }
+        }
+        $payload = $payloadObject | ConvertTo-Json -Compress -Depth 4
+        $client = [System.Net.WebClient]::new()
+        $client.Encoding = $script:Utf8NoBom
+        $client.Proxy = $null
+        $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
+        $client.Headers['Accept'] = 'application/json'
+        try {
+            $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
+        } catch {
+            $client.Dispose()
+            $startupFailure = ConvertTo-SafeSingleLineText `
+                -Value $_.Exception.Message -MaximumLength 1000
+            if ($requestDefinition.Kind -eq 'dictionary') {
+                $progressive.DictionaryResolved = $true
+                $progressive.DictionaryFailure = $startupFailure
+            } else {
+                $progressive.ModelFailure = $startupFailure
+            }
+            Write-Log -Level WARN -Message (
+                'Unable to start {0} word lookup for {1}.' -f
+                $requestDefinition.Kind, $queryText
+            ) -Exception $_.Exception
+            continue
+        }
+        $ResultState.LookupPending[$requestDefinition.PendingKey] = [pscustomobject]@{
+            Key        = $requestDefinition.PendingKey
+            LookupKey  = $lookupKey
+            Query      = $queryText
+            Mode       = $Mode
+            Kind       = [string]$requestDefinition.Kind
+            Client     = $client
+            Task       = $task
+            StartedAt  = [DateTime]::UtcNow
+            Generation = [int]$ResultState.LookupGeneration
+        }
+        $startedCount++
+    }
+
+    $ResultState.LookupEllipsisFrame = 1
+    $ResultState.LookupAnimationAt = [DateTime]::UtcNow
+    Update-ResultProgressiveWordLookup -ResultState $ResultState -LookupKey $lookupKey
+    if ($ResultState.LookupPending.Count -gt 0) {
+        $ResultState.LookupRequestTimer.Start()
+    }
+    Write-Log -Message (
+        'Started progressive on-demand word lookup for {0}: mode={1}; requests={2}; provider={3}; model={4}.' -f
+        $queryText, $Mode, $startedCount,
+        $ResultState.SelectedAnalysisProvider, $ResultState.SelectedAnalysisModel
+    )
+    return $null
+}
+
+function Complete-ResultWordLookupRequests {
+    param(
+        [hashtable]$ResultState,
+        [int]$TimeoutSeconds = 20
+    )
+
+    if ($null -eq $ResultState -or $null -eq $ResultState.LookupPending) { return }
+    foreach ($pendingKey in @($ResultState.LookupPending.Keys)) {
+        if (-not $ResultState.LookupPending.ContainsKey($pendingKey)) { continue }
+        $pending = $ResultState.LookupPending[$pendingKey]
+        if ($null -eq $pending) { continue }
+        if ([int]$pending.Generation -ne [int]$ResultState.LookupGeneration) {
+            $ResultState.LookupPending.Remove($pendingKey)
+            if ($null -ne $pending.Client) {
+                try { $pending.Client.Dispose() } catch {}
+            }
+            continue
+        }
+
+        $completed = $false
+        $timedOut = ([DateTime]::UtcNow - [DateTime]$pending.StartedAt).TotalSeconds -ge $TimeoutSeconds
+        try {
+            $completed = [bool]$pending.Task.IsCompleted
+        } catch {
+            $completed = $timedOut
+        }
+        if (-not $completed -and -not $timedOut) { continue }
+
+        $responseText = ''
+        $failure = $null
+        if ($completed -and -not $timedOut) {
+            try {
+                if ($pending.Task.IsFaulted -or $pending.Task.IsCanceled) {
+                    $failure = $pending.Task.Exception.GetBaseException()
+                } else {
+                    $responseText = [string]$pending.Task.Result
+                }
+            } catch {
+                $failure = $_.Exception
+            }
+        } elseif ($timedOut) {
+            $failure = [TimeoutException]::new(
+                ('Word lookup timed out after {0} seconds.' -f $TimeoutSeconds)
+            )
+        }
+
+        $failureDetails = if ($null -ne $failure) {
+            Get-ResultLookupFailureDetails -Exception $failure
+        } else {
+            $null
+        }
+        if ($null -ne $failureDetails -and
+            -not [string]::IsNullOrWhiteSpace([string]$failureDetails.Body)) {
+            $responseText = [string]$failureDetails.Body
+        }
+
+        $ResultState.LookupPending.Remove($pendingKey)
+        try { $pending.Client.Dispose() } catch {}
+        $lookupKey = [string]$pending.LookupKey
+        $progressive = Get-ResultProgressiveLookupState `
+            -ResultState $ResultState -LookupKey $lookupKey -Query $pending.Query
+
+        $entry = $null
+        $responseHadWords = $false
+        $successfulResponse = $false
+        $responseState = ''
+        $failureMessage = if ($null -ne $failureDetails) {
+            [string]$failureDetails.Message
+        } else {
+            ''
+        }
+        if (-not [string]::IsNullOrWhiteSpace($responseText)) {
+            try {
+                $response = ConvertFrom-Json -InputObject $responseText
+                $responseState = ConvertTo-SafeSingleLineText -Value (
+                    Get-ObjectProperty $response 'state'
+                ) -MaximumLength 80
+                if ((Get-ObjectProperty $response 'ok') -eq $false) {
+                    $serverMessage = ConvertTo-SafeSingleLineText -Value (
+                        Get-ObjectPropertyAny $response @('error', 'message', 'detail')
+                    ) -MaximumLength 1000
+                    if (-not [string]::IsNullOrWhiteSpace($serverMessage)) {
+                        $failureMessage = $serverMessage
+                    }
+                } else {
+                    $successfulResponse = $true
+                    $words = @(Get-ResultArrayProperty $response 'words')
+                    if ($words.Count -eq 0) {
+                        $singleWord = Get-ObjectProperty $response 'word'
+                        if ($null -ne $singleWord -and $singleWord -isnot [string] -and
+                            $singleWord -isnot [ValueType]) {
+                            $words = @($singleWord)
+                        }
+                    }
+                    $responseHadWords = $words.Count -gt 0
+                    if ($responseHadWords) {
+                        $data = Get-WordLookupData -Entries $words -MaximumEntries 1
+                        if ($data.Count -gt 0 -and
+                            (Test-WordLookupEntryContent -Entry $data.Entries[0])) {
+                            $entry = $data.Entries[0]
+                        }
+                    }
+                }
+            } catch {
+                $failure = $_.Exception
+                if ([string]::IsNullOrWhiteSpace($failureMessage)) {
+                    $failureMessage = ConvertTo-SafeSingleLineText `
+                        -Value $failure.Message -MaximumLength 1000
+                }
+            }
+        } elseif ($null -eq $failure) {
+            $failure = [System.IO.InvalidDataException]::new(
+                'Word lookup returned an empty response.'
+            )
+            if ([string]::IsNullOrWhiteSpace($failureMessage)) {
+                $failureMessage = '单词查询请求失败。'
+            }
+        }
+        if (-not $successfulResponse -and $null -eq $failure) {
+            $failure = [System.IO.InvalidDataException]::new($failureMessage)
+        }
+
+        if ([string]$pending.Kind -eq 'dictionary') {
+            if ($successfulResponse) {
+                $ResultState.DictionaryLookupCache[$lookupKey] = $entry
+                $progressive.DictionaryResolved = $true
+                $progressive.DictionaryEntry = $entry
+                $progressive.DictionaryFailure = ''
+                if ($null -ne $entry) {
+                    $ResultState.WordLookup[$entry.LookupKey] = $entry
+                }
+            } else {
+                $progressive.DictionaryResolved = $true
+                $progressive.DictionaryFailure = $failureMessage
+            }
+            if ($null -ne $entry -and $ResultState.LookupCache.ContainsKey($lookupKey)) {
+                $finalEntry = $ResultState.LookupCache[$lookupKey]
+                $mergedEntry = $entry
+                $contextOverride = ''
+                if ($null -eq $finalEntry) {
+                    $contextOverride = '模型未返回语境释义。'
+                } elseif (-not (Test-ResultDictionaryData -Entry $finalEntry)) {
+                    $mergedEntry = Merge-ResultWordEntries `
+                        -ModelEntry $finalEntry -DictionaryEntry $entry
+                } elseif (Test-ResultDictionaryData -Entry $finalEntry) {
+                    $mergedEntry = $finalEntry
+                }
+                $ResultState.LookupCache[$lookupKey] = $mergedEntry
+                $ResultState.WordLookup[$mergedEntry.LookupKey] = $mergedEntry
+                if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                    [void](Show-ResultWordLookupEntry `
+                        -ResultState $ResultState `
+                        -Entry $mergedEntry `
+                        -Query $pending.Query `
+                        -Mode 'dictionary-merged' `
+                        -ContextOverride $contextOverride `
+                        -PreserveView:([bool]$progressive.WordViewShown -or
+                            [string]$ResultState.ActivePane -ne 'words'))
+                    $progressive.WordViewShown = $true
+                }
+                Write-Log -Message (
+                    'Merged late dictionary data into completed model lookup for {0}.' -f
+                    $pending.Query
+                )
+            } elseif ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                Update-ResultProgressiveWordLookup `
+                    -ResultState $ResultState -LookupKey $lookupKey
+            }
+            Write-Log -Message (
+                'Dictionary-only lookup completed for {0}: success={1}; hit={2}; state={3}; error={4}.' -f
+                $pending.Query, $successfulResponse, ($null -ne $entry),
+                $responseState, $failureMessage
+            )
+            continue
+        }
+
+        if ($null -ne $entry) {
+            $ResultState.LookupCache[$lookupKey] = $entry
+            $ResultState.WordLookup[$entry.LookupKey] = $entry
+            if (Test-ResultDictionaryData -Entry $entry) {
+                $ResultState.DictionaryLookupCache[$lookupKey] = $entry
+                $progressive.DictionaryEntry = $entry
+                $progressive.DictionaryResolved = $true
+                if (Remove-ResultLookupPendingRequest `
+                    -ResultState $ResultState `
+                    -LookupKey $lookupKey `
+                    -Kind dictionary) {
+                    Write-Log -Message (
+                        'Canceled redundant dictionary-only lookup for {0}; model result already contains dictionary data.' -f
+                        $pending.Query
+                    )
+                }
+            }
+            if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                [void](Show-ResultWordLookupEntry `
+                    -ResultState $ResultState `
+                    -Entry $entry `
+                    -Query $pending.Query `
+                    -Mode ($pending.Mode + '-async') `
+                    -PreserveView:([bool]$progressive.WordViewShown -or
+                        [string]$ResultState.ActivePane -ne 'words'))
+                $progressive.WordViewShown = $true
+            }
+            Write-Log -Message (
+                'On-demand word lookup succeeded for {0}: state={1}; words={2}; modelMeaning={3}.' -f
+                $pending.Query, $responseState, $words.Count,
+                (@(Get-ResultArrayProperty $entry 'ModelMeaningsZh').Count -gt 0)
+            )
+            continue
+        }
+
+        if ($successfulResponse) {
+            # A valid resolved/miss response is safe to cache. Transport and
+            # server errors intentionally remain retryable.
+            if ($null -ne $progressive.DictionaryEntry) {
+                $dictionaryEntry = $progressive.DictionaryEntry
+                $ResultState.LookupCache[$lookupKey] = $dictionaryEntry
+                if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                    [void](Show-ResultWordLookupEntry `
+                        -ResultState $ResultState `
+                        -Entry $dictionaryEntry `
+                        -Query $pending.Query `
+                        -Mode 'dictionary-final' `
+                        -ContextOverride '模型未返回语境释义。' `
+                        -PreserveView:([bool]$progressive.WordViewShown -or
+                            [string]$ResultState.ActivePane -ne 'words'))
+                    $progressive.WordViewShown = $true
+                }
+            } else {
+                $ResultState.LookupCache[$lookupKey] = $null
+                if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+                    $missText = if ($responseHadWords) {
+                        '词典和模型都没有返回可显示的释义。'
+                    } else {
+                        ('未找到“{0}”的词典释义或语境释义。' -f $pending.Query)
+                    }
+                    [void](Show-ResultWordLookupNotice `
+                        -ResultState $ResultState `
+                        -Query $pending.Query `
+                        -BodyText $missText `
+                        -SummaryText '单词释义 · 未找到' `
+                        -EnableSpeech $true)
+                }
+            }
+            Write-Log -Message (
+                'On-demand model lookup resolved without a combined word for {0}: state={1}; dictionary={2}.' -f
+                $pending.Query, $responseState, ($null -ne $progressive.DictionaryEntry)
+            )
+            continue
+        }
+
+        if ($null -ne $failure) {
+            Write-Log -Level WARN -Message (
+                'On-demand {0} lookup failed for {1}; status={2}; serverMessage={3}.' -f
+                $pending.Kind, $pending.Query,
+                $(if ($null -ne $failureDetails) { $failureDetails.StatusCode } else { 0 }),
+                $failureMessage
+            ) -Exception $failure
+        }
+        $failureLabel = if ($failure -is [TimeoutException]) {
+            '按需查询超时，请稍后重试。'
+        } elseif (-not [string]::IsNullOrWhiteSpace($failureMessage)) {
+            $failureMessage
+        } else {
+            ('未找到“{0}”的语境释义。可换个词语或缩短选区。' -f $pending.Query)
+        }
+        $progressive.ModelFailure = $failureLabel
+        if ([string]$ResultState.ActiveLookupKey -eq $lookupKey) {
+            Update-ResultProgressiveWordLookup `
+                -ResultState $ResultState -LookupKey $lookupKey
+        }
+    }
+    Update-ResultLookupAnimation -ResultState $ResultState
+    if ($ResultState.LookupPending.Count -eq 0 -and
+        $null -ne $ResultState.LookupRequestTimer) {
+        $ResultState.LookupRequestTimer.Stop()
+    }
 }
 
 function Close-ResultSideCards {
@@ -2166,42 +4225,118 @@ function Enter-ResultMinimizedState {
     }
     Close-ResultSideCards -ResultState $ResultState
 
-    $screen = if ($ResultState.MinimizedBounds.Width -gt 0 -and
-        $ResultState.MinimizedBounds.Height -gt 0) {
-        [System.Windows.Forms.Screen]::FromRectangle($ResultState.MinimizedBounds)
-    } elseif ($form.IsHandleCreated) {
-        [System.Windows.Forms.Screen]::FromControl($form)
+    $edgeMargin = 0
+    $minimizeButtonBounds = [System.Drawing.Rectangle]::Empty
+    if ($null -ne $ResultState.MinimizeButton -and
+        -not $ResultState.MinimizeButton.IsDisposed -and
+        $ResultState.MinimizeButton.Visible) {
+        $minimizeButtonBounds = $ResultState.MinimizeButton.RectangleToScreen(
+            $ResultState.MinimizeButton.ClientRectangle
+        )
+    }
+    $buttonCenter = if ($minimizeButtonBounds.Width -gt 0 -and
+        $minimizeButtonBounds.Height -gt 0) {
+        [System.Drawing.Point]::new(
+            [int][Math]::Round(
+                ($minimizeButtonBounds.Left + $minimizeButtonBounds.Right) / 2.0
+            ),
+            [int][Math]::Round(
+                ($minimizeButtonBounds.Top + $minimizeButtonBounds.Bottom) / 2.0
+            )
+        )
     } else {
-        [System.Windows.Forms.Screen]::PrimaryScreen
+        $null
+    }
+    $ResultState.MinimizeButtonOffset = if ($null -ne $buttonCenter -and
+        $ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Normal -and
+        $ResultState.MinimizedBounds.Width -gt 0 -and
+        $ResultState.MinimizedBounds.Height -gt 0) {
+        [System.Drawing.Point]::new(
+            $buttonCenter.X - $ResultState.MinimizedBounds.Left,
+            $buttonCenter.Y - $ResultState.MinimizedBounds.Top
+        )
+    } else {
+        [System.Drawing.Point]::Empty
+    }
+
+    $screen = $null
+    if ($null -ne $buttonCenter) {
+        try {
+            $screen = [System.Windows.Forms.Screen]::FromPoint($buttonCenter)
+        } catch {
+            Write-Log -Level DEBUG -Message (
+                'Screen.FromPoint failed for the minimize-button center; using the result window fallback.'
+            ) -Exception $_.Exception
+        }
+    }
+    if ($null -eq $screen) {
+        $screen = if ($ResultState.MinimizedBounds.Width -gt 0 -and
+            $ResultState.MinimizedBounds.Height -gt 0) {
+            [System.Windows.Forms.Screen]::FromRectangle($ResultState.MinimizedBounds)
+        } elseif ($form.IsHandleCreated) {
+            [System.Windows.Forms.Screen]::FromControl($form)
+        } else {
+            [System.Windows.Forms.Screen]::PrimaryScreen
+        }
     }
     $workingArea = $screen.WorkingArea
-    $windowDpi = if ($form.IsHandleCreated) {
-        [DshCapture.NativeMethods]::GetDpiForWindow($form.Handle)
-    } else {
-        [uint32]$form.DeviceDpi
+
+    $windowDpi = 0
+    if ($null -ne $buttonCenter) {
+        try {
+            $windowDpi = [uint32][DshCapture.NativeMethods]::GetDpiForPoint(
+                $buttonCenter.X,
+                $buttonCenter.Y
+            )
+        } catch {
+            Write-Log -Level DEBUG -Message (
+                'Per-monitor DPI lookup failed for the minimize-button center; using the window DPI fallback.'
+            ) -Exception $_.Exception
+        }
+    }
+    if ($windowDpi -eq 0) {
+        $windowDpi = if ($form.IsHandleCreated) {
+            [DshCapture.NativeMethods]::GetDpiForWindow($form.Handle)
+        } else {
+            [uint32]$form.DeviceDpi
+        }
     }
     $dpiScale = [Math]::Max(1.0, [double]$windowDpi / 96.0)
     $miniWidth = [Math]::Max(64, [int][Math]::Round(64 * $dpiScale))
     $miniHeight = $miniWidth
-    $edgeMargin = 0
-    $preferredX = if ($ResultState.MinimizedBounds.Width -gt 0) {
+    $preferredX = if ($minimizeButtonBounds.Width -gt 0) {
+        $minimizeButtonBounds.Left +
+            [int][Math]::Round(($minimizeButtonBounds.Width - $miniWidth) / 2.0)
+    } elseif ($ResultState.MinimizedBounds.Width -gt 0) {
         $ResultState.MinimizedBounds.Left
     } else {
         $workingArea.Left + $edgeMargin
     }
-    $preferredY = if ($ResultState.MinimizedBounds.Height -gt 0) {
+    $preferredY = if ($minimizeButtonBounds.Height -gt 0) {
+        $minimizeButtonBounds.Top +
+            [int][Math]::Round(($minimizeButtonBounds.Height - $miniHeight) / 2.0)
+    } elseif ($ResultState.MinimizedBounds.Height -gt 0) {
         $ResultState.MinimizedBounds.Top
     } else {
         $workingArea.Top + $edgeMargin
     }
-    $miniX = [Math]::Min(
-        [Math]::Max($preferredX, $workingArea.Left + $edgeMargin),
-        $workingArea.Right - $miniWidth - $edgeMargin
-    )
-    $miniY = [Math]::Min(
-        [Math]::Max($preferredY, $workingArea.Top + $edgeMargin),
-        $workingArea.Bottom - $miniHeight - $edgeMargin
-    )
+    if ($null -ne $buttonCenter) {
+        # The minimize button is the source and destination of this transition.
+        # Keep the icon centered on that exact screen point even when it slightly
+        # overhangs a screen edge. Clamping it back inside the work area would
+        # move the icon away from the button in the upper corners.
+        $miniX = $buttonCenter.X - [int][Math]::Floor($miniWidth / 2.0)
+        $miniY = $buttonCenter.Y - [int][Math]::Floor($miniHeight / 2.0)
+    } else {
+        $miniX = [Math]::Min(
+            [Math]::Max($preferredX, $workingArea.Left + $edgeMargin),
+            $workingArea.Right - $miniWidth - $edgeMargin
+        )
+        $miniY = [Math]::Min(
+            [Math]::Max($preferredY, $workingArea.Top + $edgeMargin),
+            $workingArea.Bottom - $miniHeight - $edgeMargin
+        )
+    }
     $miniSize = [System.Drawing.Size]::new($miniWidth, $miniHeight)
 
     $form.SuspendLayout()
@@ -2241,8 +4376,8 @@ function Enter-ResultMinimizedState {
     [void][DshCapture.NativeMethods]::ShowWindow($form.Handle, 4)
     Set-ResultWindowTopMost -Form $form
     Write-Log -Message (
-        'Result minimized to floating window for {0}; bounds={1}.' -f
-        $ResultState.Id, $form.Bounds
+        'Result minimized to floating window for {0}; bounds={1}; buttonCenter={2}; buttonOffset={3}.' -f
+        $ResultState.Id, $form.Bounds, $buttonCenter, $ResultState.MinimizeButtonOffset
     )
 }
 
@@ -2255,6 +4390,32 @@ function Restore-ResultMinimizedWindow {
     }
 
     $form = $ResultState.Form
+    $buttonOffset = if ($ResultState.ContainsKey('MinimizeButtonOffset')) {
+        $ResultState.MinimizeButtonOffset
+    } else {
+        [System.Drawing.Point]::Empty
+    }
+    $restoreToButtonAnchor = (
+        $ResultState.MinimizedState -eq [System.Windows.Forms.FormWindowState]::Normal -and
+        -not $buttonOffset.IsEmpty -and
+        $ResultState.MinimizedBounds.Width -gt 0 -and
+        $ResultState.MinimizedBounds.Height -gt 0
+    )
+    $restoredBounds = $ResultState.MinimizedBounds
+    if ($restoreToButtonAnchor) {
+        $iconCenterX = [int][Math]::Round(
+            ($form.Left + $form.Right) / 2.0
+        )
+        $iconCenterY = [int][Math]::Round(
+            ($form.Top + $form.Bottom) / 2.0
+        )
+        $restoredBounds = [System.Drawing.Rectangle]::new(
+            $iconCenterX - $buttonOffset.X,
+            $iconCenterY - $buttonOffset.Y,
+            $ResultState.MinimizedBounds.Width,
+            $ResultState.MinimizedBounds.Height
+        )
+    }
     $form.SuspendLayout()
     try {
         $ResultState.IsMinimized = $false
@@ -2268,13 +4429,7 @@ function Restore-ResultMinimizedWindow {
         $ResultState.Header.Visible = $true
         $ResultState.Footer.Visible = $true
         $ResultState.ContentHost.Visible = $true
-        if ($ResultState.MinimizedBounds.Width -gt 0 -and
-            $ResultState.MinimizedBounds.Height -gt 0) {
-            $restoredBounds = $ResultState.MinimizedBounds
-            if ($ResultState.MinimizedState -ne
-                [System.Windows.Forms.FormWindowState]::Maximized) {
-                $restoredBounds.Location = $form.Location
-            }
+        if ($restoredBounds.Width -gt 0 -and $restoredBounds.Height -gt 0) {
             $form.Bounds = $restoredBounds
         }
         $form.MinimumSize = $ResultState.MinimizedMinimumSize
@@ -2283,15 +4438,20 @@ function Restore-ResultMinimizedWindow {
             $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
         } else {
             $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
-            Set-FormInsideBounds `
-                -Form $form `
-                -VirtualBounds $ResultState.VirtualBounds
+            if (-not $restoreToButtonAnchor) {
+                Set-FormInsideBounds `
+                    -Form $form `
+                    -VirtualBounds $ResultState.VirtualBounds
+            }
         }
         $chromeFactor = [Math]::Min(
             1.6,
             [Math]::Max(0.8, [int]$ResultState.FontScale / 100.0)
         )
-        Resize-ResultChromeForScale -ResultState $ResultState -Factor $chromeFactor
+        Resize-ResultChromeForScale `
+            -ResultState $ResultState `
+            -Factor $chromeFactor `
+            -PreserveLocation:$restoreToButtonAnchor
         $form.AccessibleName = 'DSH 截图翻译主卡'
         $form.PerformLayout()
     } finally {
@@ -2304,8 +4464,8 @@ function Restore-ResultMinimizedWindow {
     $form.Activate()
     [void][DshCapture.NativeMethods]::SetForegroundWindow($form.Handle)
     Write-Log -Message (
-        'Result restored from floating window for {0}; state={1}.' -f
-        $ResultState.Id, $form.WindowState
+        'Result restored from floating window for {0}; state={1}; bounds={2}; buttonAnchored={3}.' -f
+        $ResultState.Id, $form.WindowState, $form.Bounds, $restoreToButtonAnchor
     )
 }
 
@@ -2771,8 +4931,11 @@ function Complete-SelectionCapture {
             $captureId = Get-CaptureId
         }
 
-        $capturePath = Get-UniqueCapturePath -Id $captureId -Extension '.png'
-        $cropped.Save($capturePath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $capturePath = [string](Get-UniqueCapturePath -Id $captureId -Extension '.png')
+        ([System.Drawing.Bitmap]$cropped).Save(
+            [string]$capturePath,
+            [System.Drawing.Imaging.ImageFormat]::Png
+        )
         $actualWidth = $cropped.Width
         $actualHeight = $cropped.Height
 
@@ -2811,7 +4974,9 @@ function Complete-SelectionCapture {
             height = $actualHeight
         })
     } catch {
-        Write-Log -Level ERROR -Message 'Failed to save the selected screenshot.' -Exception $_.Exception
+        Write-Log -Level ERROR -Message (
+            'Failed to save the selected screenshot. Script stack: {0}' -f $_.ScriptStackTrace
+        ) -Exception $_.Exception
         Close-SelectionOverlay
     } finally {
         if ($null -ne $cropped) {
@@ -2946,7 +5111,22 @@ function Show-ResultBubble {
     if ($virtualBounds.Width -lt 1 -or $virtualBounds.Height -lt 1) {
         $virtualBounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
     }
-    $layout = Get-ResultCardLayout -VirtualBounds $virtualBounds -SelectionBounds $SelectionBounds
+    $selectionCenter = if ($SelectionBounds.IsEmpty) {
+        [System.Windows.Forms.Cursor]::Position
+    } else {
+        [System.Drawing.Point]::new(
+            [int][Math]::Round(($SelectionBounds.Left + $SelectionBounds.Right) / 2.0),
+            [int][Math]::Round(($SelectionBounds.Top + $SelectionBounds.Bottom) / 2.0)
+        )
+    }
+    $preferredWindowSize = Get-ResultWindowPreferredSize `
+        -VirtualBounds $virtualBounds `
+        -TargetPoint $selectionCenter
+    $layout = Get-ResultCardLayout `
+        -VirtualBounds $virtualBounds `
+        -SelectionBounds $SelectionBounds `
+        -PreferredWidth $preferredWindowSize.Width `
+        -PreferredHeight $preferredWindowSize.Height
     $mainBounds = $layout.Main
     $width = $mainBounds.Width
     $palette = Get-CardPalette
@@ -2969,7 +5149,7 @@ function Show-ResultBubble {
     $contentWidth = [Math]::Max(1, $width - 14)
     $captionButtonWidth = 46
     $captionButtonHeight = 44
-    $captionGroupWidth = $captionButtonWidth * 3
+    $captionGroupWidth = $captionButtonWidth * 4
 
     $header = [System.Windows.Forms.Panel]::new()
     $header.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -3009,6 +5189,25 @@ function Show-ResultBubble {
     $sourceTypeBadge.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $header.Controls.Add($sourceTypeBadge)
 
+    $settingsButton = [DshCapture.ResultIconButton]::new()
+    $settingsButton.Text = '设置'
+    $settingsButton.AccessibleName = '翻译交互设置'
+    $settingsButton.IconKind = 'gear'
+    $settingsButton.BackColor = $palette.Header
+    $settingsButton.FillColor = $palette.Header
+    $settingsButton.HoverFillColor = $palette.Hover
+    $settingsButton.PressedFillColor = $palette.Pressed
+    $settingsButton.CaptionColor = $palette.Text
+    $settingsButton.CornerRadius = 0
+    $settingsButton.Bounds = [System.Drawing.Rectangle]::new(
+        $contentWidth - $captionGroupWidth,
+        0,
+        $captionButtonWidth,
+        $captionButtonHeight
+    )
+    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $header.Controls.Add($settingsButton)
+
     $minimizeButton = [DshCapture.ResultIconButton]::new()
     $minimizeButton.Text = '最小化'
     $minimizeButton.AccessibleName = '最小化截图翻译结果'
@@ -3020,7 +5219,7 @@ function Show-ResultBubble {
     $minimizeButton.CaptionColor = $palette.Text
     $minimizeButton.CornerRadius = 0
     $minimizeButton.Bounds = [System.Drawing.Rectangle]::new(
-        $contentWidth - $captionGroupWidth,
+        $contentWidth - ($captionButtonWidth * 3),
         0,
         $captionButtonWidth,
         $captionButtonHeight
@@ -3087,47 +5286,59 @@ function Show-ResultBubble {
     $footerDivider.BackColor = $palette.Border
     $footer.Controls.Add($footerDivider)
 
-    $settingsButton = [DshCapture.ResultIconButton]::new()
-    $settingsButton.Text = '设置'
-    $settingsButton.AccessibleName = '翻译交互设置'
-    $settingsButton.IconKind = 'gear'
-    $settingsButton.BackColor = $palette.Header
-    $settingsButton.FillColor = $palette.Header
-    $settingsButton.HoverFillColor = $palette.Hover
-    $settingsButton.PressedFillColor = $palette.Pressed
-    $settingsButton.CaptionColor = $palette.TextMuted
-    $settingsButton.CornerRadius = 9
-    $settingsButton.Bounds = [System.Drawing.Rectangle]::new(8, 11, 36, 36)
-    $settingsButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
-    $footer.Controls.Add($settingsButton)
-
     $statusLabel = [System.Windows.Forms.Label]::new()
     $statusLabel.Text = '正在分析选区 · · ·'
     $statusLabel.ForeColor = $palette.TextMuted
     $statusLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
     $statusLabel.AutoEllipsis = $true
     $statusLabel.AutoSize = $false
-    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(52, 7, [Math]::Max(80, $contentWidth - 181), 20)
+    $statusLabel.Bounds = [System.Drawing.Rectangle]::new(13, 7, [Math]::Max(80, $contentWidth - 142), 20)
     $statusLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $footer.Controls.Add($statusLabel)
 
-    $modelLabel = [DshCapture.ResultPillButton]::new()
-    $modelLabel.Name = 'ResultModelSelector'
-    $modelLabel.Text = ''
-    $modelLabel.AccessibleName = '切换截图翻译模型'
-    $modelLabel.Enabled = $false
-    $modelLabel.BackColor = $palette.Header
-    $modelLabel.FillColor = $palette.Header
-    $modelLabel.HoverFillColor = $palette.Hover
-    $modelLabel.PressedFillColor = $palette.Pressed
-    $modelLabel.CaptionColor = $palette.TextFaint
-    $modelLabel.CornerRadius = 8
-    $modelLabel.LeftAlignText = $true
-    $modelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
-    $modelLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
-    $modelLabel.Bounds = [System.Drawing.Rectangle]::new(52, 24, [Math]::Max(80, $contentWidth - 177), 25)
-    $modelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
-    $footer.Controls.Add($modelLabel)
+    $ocrModelLabel = [DshCapture.ResultPillButton]::new()
+    $ocrModelLabel.Name = 'ResultOcrModelSelector'
+    $ocrModelLabel.Text = ''
+    $ocrModelLabel.AccessibleName = '切换截图文字识别模型'
+    $ocrModelLabel.Enabled = $false
+    $ocrModelLabel.BackColor = $palette.Header
+    $ocrModelLabel.FillColor = $palette.Header
+    $ocrModelLabel.HoverFillColor = $palette.Hover
+    $ocrModelLabel.PressedFillColor = $palette.Pressed
+    $ocrModelLabel.CaptionColor = $palette.TextFaint
+    $ocrModelLabel.CornerRadius = 8
+    $ocrModelLabel.LeftAlignText = $true
+    $ocrModelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
+    $ocrModelLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $ocrModelLabel.Bounds = [System.Drawing.Rectangle]::new(
+        13, 28, [Math]::Max(88, [int](($contentWidth - 152) / 2)), 28
+    )
+    $ocrModelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
+        [System.Windows.Forms.AnchorStyles]::Left -bor
+        [System.Windows.Forms.AnchorStyles]::Right
+    $footer.Controls.Add($ocrModelLabel)
+
+    $analysisModelLabel = [DshCapture.ResultPillButton]::new()
+    $analysisModelLabel.Name = 'ResultAnalysisModelSelector'
+    $analysisModelLabel.Text = ''
+    $analysisModelLabel.AccessibleName = '切换截图分析模型'
+    $analysisModelLabel.Enabled = $false
+    $analysisModelLabel.BackColor = $palette.Header
+    $analysisModelLabel.FillColor = $palette.Header
+    $analysisModelLabel.HoverFillColor = $palette.Hover
+    $analysisModelLabel.PressedFillColor = $palette.Pressed
+    $analysisModelLabel.CaptionColor = $palette.TextFaint
+    $analysisModelLabel.CornerRadius = 8
+    $analysisModelLabel.LeftAlignText = $true
+    $analysisModelLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8)
+    $analysisModelLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $analysisModelLabel.Bounds = [System.Drawing.Rectangle]::new(
+        190, 28, [Math]::Max(88, [int](($contentWidth - 152) / 2)), 28
+    )
+    $analysisModelLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor
+        [System.Windows.Forms.AnchorStyles]::Left -bor
+        [System.Windows.Forms.AnchorStyles]::Right
+    $footer.Controls.Add($analysisModelLabel)
 
     $copyButton = [DshCapture.ResultPillButton]::new()
     $copyButton.Text = '复制全部'
@@ -3288,12 +5499,12 @@ function Show-ResultBubble {
     $interactionSettingsPanel.Name = 'ResultInteractionSettings'
     $interactionSettingsPanel.AccessibleName = '翻译交互设置'
     $interactionSettingsPanel.Bounds = [System.Drawing.Rectangle]::new(
-        8,
-        [Math]::Max(49, $form.ClientSize.Height - 207),
+        [Math]::Max(8, $contentWidth - 248),
+        50,
         240,
         142
     )
-    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+    $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $interactionSettingsPanel.BackColor = $palette.Surface
     $interactionSettingsPanel.FillColor = $palette.Surface
     $interactionSettingsPanel.BorderColor = $palette.Border
@@ -3445,7 +5656,7 @@ function Show-ResultBubble {
     $bodyText = New-ResultPaneText -Name 'ResultTranslationBody' -AccessibleName '译文' -FontSize 11
     $bodyText.Text = '正在分析选中的屏幕区域…'
     $wordBodyText = New-ResultPaneText -Name 'ResultWordsBody' -AccessibleName '单词释义内容' -FontSize 9.5
-    $wordBodyText.Text = '正在整理单词释义…'
+    $wordBodyText.Text = '将鼠标移到上方原文，或拖选一个词语，按需查询语境释义。'
     $meaningBodyText = New-ResultPaneText -Name 'ResultMeaningBody' -AccessibleName '意思拆解内容' -FontSize 9.5
     $meaningBodyText.Text = '正在整理意思拆解…'
 
@@ -3456,41 +5667,7 @@ function Show-ResultBubble {
     $wordPanel = [System.Windows.Forms.Panel]::new()
     $wordPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
     $wordPanel.BackColor = $palette.Surface
-    $wordSourceLayout = [System.Windows.Forms.TableLayoutPanel]::new()
-    $wordSourceLayout.Name = 'ResultWordSourceBar'
-    $wordSourceLayout.Dock = [System.Windows.Forms.DockStyle]::Top
-    $wordSourceLayout.Height = 0
-    $wordSourceLayout.Visible = $false
-    $wordSourceLayout.ColumnCount = 2
-    $wordSourceLayout.RowCount = 1
-    $wordSourceLayout.Padding = [System.Windows.Forms.Padding]::new(0, 2, 0, 4)
-    $wordSourceLayout.Margin = [System.Windows.Forms.Padding]::new(0)
-    [void]$wordSourceLayout.ColumnStyles.Add(
-        [System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::AutoSize)
-    )
-    [void]$wordSourceLayout.ColumnStyles.Add(
-        [System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100)
-    )
-    $wordSourceLabel = [System.Windows.Forms.Label]::new()
-    $wordSourceLabel.Text = '词典来源'
-    $wordSourceLabel.AccessibleName = '词典来源'
-    $wordSourceLabel.AutoSize = $true
-    $wordSourceLabel.ForeColor = $palette.TextMuted
-    $wordSourceLabel.Font = [System.Drawing.Font]::new('Segoe UI', 8.5)
-    $wordSourceLabel.Margin = [System.Windows.Forms.Padding]::new(0, 5, 8, 0)
-    $wordSourceLayout.Controls.Add($wordSourceLabel, 0, 0)
-    $wordSourceFlow = [System.Windows.Forms.FlowLayoutPanel]::new()
-    $wordSourceFlow.Name = 'ResultWordSourceTags'
-    $wordSourceFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $wordSourceFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
-    $wordSourceFlow.WrapContents = $false
-    $wordSourceFlow.AutoScroll = $false
-    $wordSourceFlow.Margin = [System.Windows.Forms.Padding]::new(0)
-    $wordSourceFlow.Padding = [System.Windows.Forms.Padding]::new(0)
-    $wordSourceFlow.BackColor = $palette.Surface
-    $wordSourceLayout.Controls.Add($wordSourceFlow, 1, 0)
     $wordPanel.Controls.Add($wordBodyText)
-    $wordPanel.Controls.Add($wordSourceLayout)
     $meaningPanel = [System.Windows.Forms.Panel]::new()
     $meaningPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
     $meaningPanel.BackColor = $palette.Surface
@@ -3548,18 +5725,12 @@ function Show-ResultBubble {
     $wordPanel.Controls.Add($speakButton)
     $speakButton.BringToFront()
     $positionSpeakButton = {
-        $top = if ($wordSourceLayout.Visible) {
-            $wordBodyText.Top + 3
-        } else {
-            3
-        }
         $speakButton.Location = [System.Drawing.Point]::new(
             [Math]::Max(3, $wordPanel.ClientSize.Width - $speakButton.Width - 6),
-            $top
+            3
         )
     }.GetNewClosure()
     $wordPanel.Add_Resize({ & $positionSpeakButton }.GetNewClosure())
-    $wordSourceLayout.Add_VisibleChanged({ & $positionSpeakButton }.GetNewClosure())
     & $positionSpeakButton
 
     $sideForms = New-Object System.Collections.Generic.List[System.Windows.Forms.Form]
@@ -3595,6 +5766,7 @@ function Show-ResultBubble {
         MinimizedBounds    = [System.Drawing.Rectangle]::Empty
         MinimizedMinimumSize = [System.Drawing.Size]::Empty
         MinimizedMaximumSize = [System.Drawing.Size]::Empty
+        MinimizeButtonOffset = [System.Drawing.Point]::Empty
         MinimizeButton     = $minimizeButton
         MaximizeButton     = $maximizeButton
         CloseButton        = $closeButton
@@ -3606,11 +5778,31 @@ function Show-ResultBubble {
         SourceTypeBadge    = $sourceTypeBadge
         Footer             = $footer
         Status             = $statusLabel
-        Model              = $modelLabel
+        OcrModel           = $ocrModelLabel
+        AnalysisModel      = $analysisModelLabel
+        Model              = $analysisModelLabel
+        SelectedOcrProvider = ''
+        SelectedOcrModel   = ''
+        SelectedAnalysisProvider = ''
+        SelectedAnalysisModel = ''
         SelectedProvider   = ''
         SelectedModel      = ''
+        OcrModels          = @()
+        AnalysisModels     = @()
         AvailableModels    = @()
+        OcrModelMenu       = $null
+        AnalysisModelMenu  = $null
         ModelMenu          = $null
+        LookupUrl          = ''
+        LookupCache        = @{}
+        DictionaryLookupCache = @{}
+        ProgressiveLookups = @{}
+        LookupPending      = @{}
+        LookupGeneration   = 0
+        LookupEllipsisFrame = 1
+        LookupAnimationAt  = [DateTime]::UtcNow
+        ActiveLookupKey    = ''
+        ResultRevision     = $null
         Copy               = $copyButton
         SpeakButton        = $speakButton
         CurrentSpeechText  = ''
@@ -3620,9 +5812,8 @@ function Show-ResultBubble {
         TabRowStyle        = $tabRowStyle
         WordRichText       = ''
         MeaningRichText    = ''
-        WordSourceLayout   = $wordSourceLayout
-        WordSourceLabel    = $wordSourceLabel
-        WordSourceFlow     = $wordSourceFlow
+        WordPanel          = $wordPanel
+        WordTagRows        = New-Object System.Collections.Generic.List[object]
         WordSources        = @()
         Form               = $form
         ResultReady        = $false
@@ -3638,6 +5829,7 @@ function Show-ResultBubble {
         ActivePane          = 'translation'
         WordCard            = $null
         WordEntries         = @()
+        WordRenderEntries   = @()
         LookupSegments      = @()
         SourceLanguage      = 'unknown'
         WordLookup          = @{}
@@ -3648,10 +5840,21 @@ function Show-ResultBubble {
         PendingSelectionText = ''
         PendingDoubleClickSegment = $null
         LookupTimer         = [System.Windows.Forms.Timer]::new()
+        LookupRequestTimer  = [System.Windows.Forms.Timer]::new()
         ResizeLogTimer      = [System.Windows.Forms.Timer]::new()
         UserMoved           = $false
         Closing             = $false
     }
+    $updateWordTagPositions = {
+        Update-ResultWordTagPositions -ResultState $state
+    }.GetNewClosure()
+    $wordPanel.Add_Resize({
+        & $positionSpeakButton
+        & $updateWordTagPositions
+    }.GetNewClosure())
+    $wordPanel.Add_VisibleChanged({ & $updateWordTagPositions }.GetNewClosure())
+    $wordBodyText.Add_VScroll({ & $updateWordTagPositions }.GetNewClosure())
+    $wordBodyText.Add_TextChanged({ & $updateWordTagPositions }.GetNewClosure())
     foreach ($kind in @('translation', 'words', 'meaning')) {
         $paneKind = $kind
         $paneButtons[$kind].Add_Click({
@@ -3667,11 +5870,20 @@ function Show-ResultBubble {
         }
         [void](Speak-ResultPronunciation -ResultState $state)
     }.GetNewClosure())
-    $modelLabel.Add_Click({
-        if (-not $state.Model.Enabled -or $null -eq $state.ModelMenu) { return }
-        $state.ModelMenu.Show(
-            $state.Model,
-            [System.Drawing.Point]::new(0, $state.Model.Height)
+    $ocrModelLabel.Add_Click({
+        if (-not $state.OcrModel.Enabled -or $null -eq $state.OcrModelMenu) { return }
+        $state.OcrModelMenu.Show(
+            $state.OcrModel,
+            [System.Drawing.Point]::new(0, $state.OcrModel.Height)
+        )
+    }.GetNewClosure())
+    $analysisModelLabel.Add_Click({
+        if (-not $state.AnalysisModel.Enabled -or $null -eq $state.AnalysisModelMenu) {
+            return
+        }
+        $state.AnalysisModelMenu.Show(
+            $state.AnalysisModel,
+            [System.Drawing.Point]::new(0, $state.AnalysisModel.Height)
         )
     }.GetNewClosure())
     Set-ResultPane -ResultState $state -Kind 'translation'
@@ -3753,15 +5965,44 @@ function Show-ResultBubble {
                 $selectionKey -ne $state.LastSelectionKey) {
                 $state.LastSelectionKey = $selectionKey
                 $state.LastHoverWord = ''
-                [void](Update-WordLookupCard -ResultState $state -Query $selected -Mode 'selection')
+                [void](Start-ResultWordLookup `
+                    -ResultState $state -Query $selected -Mode 'selection')
             }
             return
         }
         if (-not [string]::IsNullOrWhiteSpace($hovered) -and
             $hovered -ne $state.LastHoverWord) {
+            if (-not $state.HoverLookupEnabled) {
+                $state.LastHoverWord = ''
+                return
+            }
+            $clientPoint = $originalBody.PointToClient(
+                [System.Windows.Forms.Cursor]::Position
+            )
+            if (-not $originalBody.ClientRectangle.Contains($clientPoint) -or
+                -not [string]::IsNullOrWhiteSpace([string]$originalBody.SelectedText)) {
+                $state.LastHoverWord = ''
+                return
+            }
+            $characterIndex = $originalBody.GetCharIndexFromPosition($clientPoint)
+            $currentHoveredWord = Get-WordAtCharacterIndex `
+                -TextBox $originalBody `
+                -CharacterIndex $characterIndex `
+                -KnownWords @($state.WordEntries) `
+                -Segments @($state.LookupSegments) `
+                -Language ([string]$state.SourceLanguage)
+            if ($currentHoveredWord -ne $hovered) {
+                $state.LastHoverWord = ''
+                return
+            }
             $state.LastHoverWord = $hovered
-            [void](Update-WordLookupCard -ResultState $state -Query $hovered -Mode 'hover')
+            [void](Start-ResultWordLookup `
+                -ResultState $state -Query $hovered -Mode 'hover')
         }
+    }.GetNewClosure())
+    $state.LookupRequestTimer.Interval = 90
+    $state.LookupRequestTimer.Add_Tick({
+        Complete-ResultWordLookupRequests -ResultState $state
     }.GetNewClosure())
 
     $restoreFromMinimizedIcon = {
@@ -3883,6 +6124,14 @@ function Show-ResultBubble {
         $form.Close()
     }.GetNewClosure())
 
+    $form.Add_UserResizeCompleted({
+        if ($form.IsDisposed -or $state.IsMinimized -or
+            $form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) {
+            return
+        }
+        Save-ResultWindowPreferredSize -Form $form
+    }.GetNewClosure())
+
     $state.ResizeLogTimer.Interval = 250
     $state.ResizeLogTimer.Add_Tick({
         $state.ResizeLogTimer.Stop()
@@ -3962,6 +6211,13 @@ function Show-ResultBubble {
             [System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None -or
             -not [string]::IsNullOrWhiteSpace([string]$sender.SelectedText)) { return }
         $clientPoint = $sender.PointToClient([System.Windows.Forms.Cursor]::Position)
+        if (-not $sender.ClientRectangle.Contains($clientPoint)) {
+            $state.PendingHoverWord = ''
+            $state.PendingSelectionText = ''
+            $state.LastHoverWord = ''
+            $state.LookupTimer.Stop()
+            return
+        }
         $characterIndex = $sender.GetCharIndexFromPosition($clientPoint)
         $hoveredWord = Get-WordAtCharacterIndex -TextBox $sender `
             -CharacterIndex $characterIndex `
@@ -3996,6 +6252,7 @@ function Show-ResultBubble {
         if ([string]::IsNullOrWhiteSpace($selectedText) -or $selectedText.Length -gt 300) {
             $state.PendingSelectionText = ''
             $state.PendingHoverWord = ''
+            $state.LastSelectionKey = ''
             $state.LookupTimer.Stop()
             return
         }
@@ -4254,11 +6511,19 @@ function Show-ResultBubble {
     $form.Add_FormClosed({
         param($sender, $eventArgs)
         try {
+            Cancel-ResultWordLookups -ResultState $state
+            Write-ProtocolEvent -Payload ([ordered]@{
+                type = 'result-window-closed'
+                id   = [string]$Id
+            })
             & $releaseMinimizedIconResources
-            if ($null -ne $state.ModelMenu) {
-                $state.ModelMenu.Dispose()
-                $state.ModelMenu = $null
+            foreach ($menuProperty in @('OcrModelMenu', 'AnalysisModelMenu')) {
+                if ($null -ne $state[$menuProperty]) {
+                    $state[$menuProperty].Dispose()
+                    $state[$menuProperty] = $null
+                }
             }
+            $state.ModelMenu = $null
             if ($null -ne $state.SpeechSynthesizer) {
                 try {
                     $state.SpeechSynthesizer.SpeakAsyncCancelAll()
@@ -4269,6 +6534,10 @@ function Show-ResultBubble {
             if ($null -ne $state.LookupTimer) {
                 $state.LookupTimer.Stop()
                 $state.LookupTimer.Dispose()
+            }
+            if ($null -ne $state.LookupRequestTimer) {
+                $state.LookupRequestTimer.Stop()
+                $state.LookupRequestTimer.Dispose()
             }
             if ($null -ne $state.ResizeLogTimer) {
                 $state.ResizeLogTimer.Stop()
@@ -4311,20 +6580,63 @@ function Show-ResultBubble {
     return $form
 }
 
-function Update-ResultModelSelector {
-    param([hashtable]$ResultState)
+function Get-ResultModelButtonText {
+    param(
+        [ValidateSet('ocr', 'analysis')]
+        [string]$Kind,
+        [string]$Name
+    )
 
-    if ($null -eq $ResultState -or $null -eq $ResultState.Model) { return }
-    if ($null -ne $ResultState.ModelMenu) {
-        $ResultState.ModelMenu.Dispose()
-        $ResultState.ModelMenu = $null
+    $prefix = if ($Kind -eq 'ocr') { 'OCR' } else { '分析' }
+    $safeName = ConvertTo-SafeSingleLineText -Value $Name -MaximumLength 120
+    if ([string]::IsNullOrWhiteSpace($safeName)) {
+        return '{0}: ▾' -f $prefix
     }
+    return '{0}: {1} ▾' -f $prefix, $safeName
+}
+
+function Update-ResultModelSelector {
+    param(
+        [hashtable]$ResultState,
+        [ValidateSet('ocr', 'analysis')]
+        [string]$Kind = 'analysis'
+    )
+
+    if ($null -eq $ResultState) { return }
+    $button = if ($Kind -eq 'ocr') {
+        $ResultState.OcrModel
+    } else {
+        $ResultState.AnalysisModel
+    }
+    if ($null -eq $button) { return }
+    $menuProperty = if ($Kind -eq 'ocr') { 'OcrModelMenu' } else { 'AnalysisModelMenu' }
+    $existingMenu = $ResultState[$menuProperty]
+    if ($null -ne $existingMenu) {
+        $existingMenu.Dispose()
+        $ResultState[$menuProperty] = $null
+    }
+    $models = if ($Kind -eq 'ocr') {
+        @($ResultState.OcrModels)
+    } else {
+        @($ResultState.AnalysisModels)
+    }
+    $selectedProvider = if ($Kind -eq 'ocr') {
+        [string]$ResultState.SelectedOcrProvider
+    } else {
+        [string]$ResultState.SelectedAnalysisProvider
+    }
+    $selectedModel = if ($Kind -eq 'ocr') {
+        [string]$ResultState.SelectedOcrModel
+    } else {
+        [string]$ResultState.SelectedAnalysisModel
+    }
+
     $menu = [System.Windows.Forms.ContextMenuStrip]::new()
-    $menu.Tag = $ResultState
+    $menu.Tag = [pscustomobject]@{ State = $ResultState; Kind = $Kind }
     $menu.ShowCheckMargin = $true
     $menu.ShowImageMargin = $false
     $groups = @(
-        @($ResultState.AvailableModels) |
+        $models |
             Where-Object {
                 $null -ne $_ -and
                 -not [string]::IsNullOrWhiteSpace([string]$_.Provider) -and
@@ -4357,18 +6669,49 @@ function Update-ResultModelSelector {
                 Name = $modelName
             }
             $item.Checked =
-                [string]$ResultState.SelectedProvider -eq [string]$modelOption.Provider -and
-                [string]$ResultState.SelectedModel -eq [string]$modelOption.Model
+                $selectedProvider -eq [string]$modelOption.Provider -and
+                $selectedModel -eq [string]$modelOption.Model
             $item.ToolTipText = '{0} / {1}' -f $modelOption.Provider, $modelOption.Model
             $item.Add_Click({
                 param($sender, $eventArgs)
                 $owner = $sender.Owner
-                $modelState = $owner.Tag
+                $menuContext = $owner.Tag
                 $choice = $sender.Tag
-                if ($null -eq $modelState -or $null -eq $choice) { return }
-                $modelState.SelectedProvider = [string]$choice.Provider
-                $modelState.SelectedModel = [string]$choice.Model
-                $modelState.Model.Text = 'Model: {0} ▾' -f [string]$choice.Name
+                if ($null -eq $menuContext -or $null -eq $choice) { return }
+                $modelState = $menuContext.State
+                $selectedKind = [string]$menuContext.Kind
+                $currentProvider = if ($selectedKind -eq 'ocr') {
+                    [string]$modelState.SelectedOcrProvider
+                } else {
+                    [string]$modelState.SelectedAnalysisProvider
+                }
+                $currentModel = if ($selectedKind -eq 'ocr') {
+                    [string]$modelState.SelectedOcrModel
+                } else {
+                    [string]$modelState.SelectedAnalysisModel
+                }
+                if ($currentProvider -eq [string]$choice.Provider -and
+                    $currentModel -eq [string]$choice.Model) {
+                    return
+                }
+
+                Cancel-ResultWordLookups -ResultState $modelState
+                $modelState.LookupCache = @{}
+                $modelState.DictionaryLookupCache = @{}
+                $modelState.ProgressiveLookups = @{}
+                if ($selectedKind -eq 'ocr') {
+                    $modelState.SelectedOcrProvider = [string]$choice.Provider
+                    $modelState.SelectedOcrModel = [string]$choice.Model
+                    $modelState.OcrModel.Text =
+                        Get-ResultModelButtonText -Kind ocr -Name ([string]$choice.Name)
+                } else {
+                    $modelState.SelectedAnalysisProvider = [string]$choice.Provider
+                    $modelState.SelectedAnalysisModel = [string]$choice.Model
+                    $modelState.SelectedProvider = [string]$choice.Provider
+                    $modelState.SelectedModel = [string]$choice.Model
+                    $modelState.AnalysisModel.Text =
+                        Get-ResultModelButtonText -Kind analysis -Name ([string]$choice.Name)
+                }
                 foreach ($menuItem in @($owner.Items)) {
                     if ($null -ne $menuItem.Tag) {
                         $menuItem.Checked =
@@ -4376,11 +6719,15 @@ function Update-ResultModelSelector {
                             [string]$menuItem.Tag.Model -eq [string]$choice.Model
                     }
                 }
+                $modelState.Status.ForeColor = (Get-CardPalette).Primary
+                $modelState.Status.Text = '模型已切换 · 正在请求重新分析…'
                 Write-ProtocolEvent -Payload ([ordered]@{
-                    type     = 'model-settings'
-                    provider = [string]$choice.Provider
-                    model    = [string]$choice.Model
-                    name     = [string]$choice.Name
+                    type              = 'model-settings'
+                    id                = [string]$modelState.Id
+                    ocrProvider       = [string]$modelState.SelectedOcrProvider
+                    ocrModel          = [string]$modelState.SelectedOcrModel
+                    analysisProvider  = [string]$modelState.SelectedAnalysisProvider
+                    analysisModel     = [string]$modelState.SelectedAnalysisModel
                 })
             }.GetNewClosure())
             [void]$menu.Items.Add($item)
@@ -4388,15 +6735,32 @@ function Update-ResultModelSelector {
         }
     }
     if ($modelCount -eq 0) {
-        $empty = [System.Windows.Forms.ToolStripMenuItem]::new('没有可切换的识图模型')
+        $emptyText = if ($Kind -eq 'ocr') {
+            '没有可切换的文字识别模型'
+        } else {
+            '没有可切换的翻译分析模型'
+        }
+        $empty = [System.Windows.Forms.ToolStripMenuItem]::new($emptyText)
         $empty.Enabled = $false
         [void]$menu.Items.Add($empty)
     }
-    $ResultState.ModelMenu = $menu
-    $ResultState.Model.ContextMenuStrip = $menu
-    $ResultState.Model.Enabled = $modelCount -gt 0
-    $ResultState.Model.AccessibleDescription =
-        if ($modelCount -gt 0) { '点击选择下一次截图使用的模型' } else { '没有可切换的识图模型' }
+    $ResultState[$menuProperty] = $menu
+    $button.ContextMenuStrip = $menu
+    $button.Enabled = $modelCount -gt 0
+    $button.AccessibleDescription = if ($modelCount -gt 0) {
+        if ($Kind -eq 'ocr') {
+            '点击选择截图 OCR 模型'
+        } else {
+            '点击选择翻译分析模型；切换后立即重新分析当前截图'
+        }
+    } elseif ($Kind -eq 'ocr') {
+        '没有可切换的 OCR 模型'
+    } else {
+        '没有可切换的翻译分析模型'
+    }
+    if ($Kind -eq 'analysis') {
+        $ResultState.ModelMenu = $menu
+    }
 }
 
 function Update-ResultBubble {
@@ -4414,6 +6778,20 @@ function Update-ResultBubble {
     }
 
     $state = $form.Tag
+    $incomingRevision = Get-ObjectProperty -InputObject $Result -Name 'revision'
+    $revisionIdentity = if ($null -eq $incomingRevision -or
+        [string]::IsNullOrWhiteSpace([string]$incomingRevision)) {
+        '<legacy-unversioned>'
+    } else {
+        [string]$incomingRevision
+    }
+    if ([string]$state.ResultRevision -ne $revisionIdentity) {
+        Cancel-ResultWordLookups -ResultState $state
+        $state.LookupCache = @{}
+        $state.DictionaryLookupCache = @{}
+        $state.ProgressiveLookups = @{}
+        $state.ResultRevision = $revisionIdentity
+    }
     $ok = Get-ObjectProperty -InputObject $Result -Name 'ok'
     if ($ok -eq $true) {
         $view = Get-ResultViewContent -Result $Result
@@ -4421,6 +6799,29 @@ function Update-ResultBubble {
         $warningText = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'warning') -MaximumLength 2000
         $wordWarning = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'wordWarning') -MaximumLength 2000
         $meaningWarning = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $Result -Name 'meaningWarning') -MaximumLength 2000
+        $rerunError = Limit-DisplayText -Value (
+            Get-ObjectProperty -InputObject $Result -Name 'rerunError'
+        ) -MaximumLength 2000
+        $rerunPhase = ConvertTo-SafeSingleLineText -Value (
+            Get-ObjectPropertyAny $Result @('phase', 'rerunPhase')
+        ) -MaximumLength 80
+        $rerunPhaseKey = ($rerunPhase.ToLowerInvariant() -replace '[^a-z]+', '-').Trim('-')
+        $terminalRerun = -not [string]::IsNullOrWhiteSpace($rerunError) -or
+            $rerunPhaseKey -in @(
+                'timeout', 'timed-out', 'aborted', 'cancelled', 'canceled',
+                'error', 'failed', 'failure'
+            )
+        $terminalRerunText = if (-not [string]::IsNullOrWhiteSpace($rerunError)) {
+            '重新分析失败 · ' + $rerunError.Trim()
+        } elseif ($rerunPhaseKey -in @('timeout', 'timed-out')) {
+            '重新分析超时 · 请重试'
+        } elseif ($rerunPhaseKey -in @('aborted', 'cancelled', 'canceled')) {
+            '重新分析已取消 · 请重试'
+        } elseif ($rerunPhaseKey -in @('error', 'failed', 'failure')) {
+            '重新分析失败'
+        } else {
+            ''
+        }
         $isTruncated = (Get-ObjectProperty -InputObject $Result -Name 'truncated') -eq $true
         $isPartial = (Get-ObjectProperty -InputObject $Result -Name 'partial') -eq $true
         $state.DictionaryLookupReady = $false
@@ -4432,25 +6833,18 @@ function Update-ResultBubble {
         $state.PendingDoubleClickSegment = $null
         $state.WordLookup = $view.WordLookup
         $state.WordEntries = @($view.WordEntries)
+        $state.WordRenderEntries = @()
         $state.LookupSegments = @($view.LookupSegments)
         $state.SourceLanguage = [string]$view.SourceLanguage
+        $state.LookupUrl = [string]$view.LookupUrl
+        $state.LookupCache = @{}
+        $state.DictionaryLookupCache = @{}
+        $state.ProgressiveLookups = @{}
+        $state.ActiveLookupKey = ''
         $state.CurrentSpeechText = ''
-        if ($state.WordEntries.Count -gt 0) {
-            $firstWord = $state.WordEntries[0]
-            $state.CurrentSpeechText = if (
-                [string]$state.SourceLanguage -eq 'ja' -and
-                -not [string]::IsNullOrWhiteSpace([string]$firstWord.Phonetic)
-            ) {
-                [string]$firstWord.Phonetic
-            } else {
-                [string]$firstWord.Word
-            }
-        }
         if ($null -ne $state.SpeakButton) {
-            $state.SpeakButton.Enabled =
-                -not [string]::IsNullOrWhiteSpace([string]$state.CurrentSpeechText)
+            $state.SpeakButton.Enabled = $false
         }
-        Set-ResultWordSources -ResultState $state -Entries $state.WordEntries
         $state.WordCard = $null
         Close-ResultSideCards -ResultState $state
 
@@ -4460,29 +6854,45 @@ function Update-ResultBubble {
         } else {
             $view.MainText + [Environment]::NewLine + [Environment]::NewLine + '提示：' + $warningText
         }
-        $state.WordRichText = [string]$view.WordsText
+        $wordLookupAvailable = (
+            -not [string]::IsNullOrWhiteSpace([string]$state.LookupUrl) -or
+            [int]$view.LookupEntryCount -gt 0 -or
+            [int]$view.WordEntryCount -gt 0 -or
+            [int]$view.LookupSegmentCount -gt 0
+        )
+        $wordPrompt = '将鼠标移到上方原文，或拖选一个词语，按需查询语境释义。'
+        $state.WordRichText = $wordPrompt
         $state.MeaningRichText = [string]$view.GrammarText
-        if (-not [string]::IsNullOrWhiteSpace($view.WordsText)) {
-            $withoutSourceLabels = ConvertTo-WordCardText -Entries @($state.WordEntries) -OmitSourceLabels
-            if (-not [string]::IsNullOrWhiteSpace($withoutSourceLabels)) {
-                $state.WordRichText = $withoutSourceLabels
-            }
-            $state.WordBody.Rtf = ConvertTo-SideCardRtf -Kind words -BodyText $state.WordRichText `
-                -Scale ([Math]::Max(0.8, [Math]::Min(1.6, [int]$state.FontScale / 100.0)))
-        } elseif (-not [string]::IsNullOrWhiteSpace($wordWarning)) {
-            $state.WordBody.Text = '没有生成可显示的词义。' + [Environment]::NewLine + [Environment]::NewLine + $wordWarning
+        if (-not $wordLookupAvailable -and
+            -not [string]::IsNullOrWhiteSpace($wordWarning)) {
+            $state.WordRichText = '暂未生成词义。' + [Environment]::NewLine +
+                [Environment]::NewLine + $wordWarning
+            $state.WordBody.Text = $state.WordRichText
+        } elseif ($wordLookupAvailable) {
+            $state.WordBody.Text = $wordPrompt
         } elseif ($isPartial) {
             $state.WordBody.Text = '词义还在整理中…'
         } elseif ($isTruncated) {
-            $state.WordBody.Text = '内容较长，未生成完整单词释义。可缩短选区，或在提示词管理里要求更简洁的回复。'
+            $state.WordBody.Text = '内容较长，未生成完整单词释义。可缩短选区后重试。'
         } else {
-            $state.WordBody.Text = '词典和模型都没有返回可显示的词义。可重新框选更完整的词语。'
+            $state.WordBody.Text = '没有返回可查询的词语。可以重新框选更完整的单词或短语。'
         }
+        Write-Log -Message (
+            'Result word state for {0}: lookup={1}; deferredUrl={2}; entries={3}; segments={4}; warning={5}.' -f
+            $Id, $wordLookupAvailable, (-not [string]::IsNullOrWhiteSpace([string]$state.LookupUrl)),
+            $view.WordEntryCount, $view.LookupSegmentCount,
+            (-not [string]::IsNullOrWhiteSpace($wordWarning))
+        )
+        Set-ResultWordTags -ResultState $state -Entries @()
         if (-not [string]::IsNullOrWhiteSpace($view.GrammarText)) {
             $state.MeaningBody.Rtf = ConvertTo-SideCardRtf -Kind grammar -BodyText $view.GrammarText `
                 -Scale ([Math]::Max(0.8, [Math]::Min(1.6, [int]$state.FontScale / 100.0)))
         } elseif (-not [string]::IsNullOrWhiteSpace($meaningWarning)) {
             $state.MeaningBody.Text = '没有生成可显示的意思拆解。' + [Environment]::NewLine + [Environment]::NewLine + $meaningWarning
+        } elseif ($terminalRerun) {
+            $state.MeaningBody.Text = $terminalRerunText
+        } elseif ($isPartial -and [string]$view.Phase -eq 'ocr') {
+            $state.MeaningBody.Text = '等待文字识别和翻译完成后开始意思拆解。'
         } elseif ($isPartial) {
             $state.MeaningBody.Text = '意思拆解还在整理中…'
         } elseif ($isTruncated) {
@@ -4515,31 +6925,58 @@ function Update-ResultBubble {
         }
         $state.ResultReady = $true
 
-        $state.SelectedProvider = [string]$view.Provider
-        $state.SelectedModel = [string]$view.Model
-        $state.AvailableModels = @($view.AvailableModels)
-        $selectedOption = @(
-            $state.AvailableModels |
+        $state.SelectedOcrProvider = [string]$view.OcrProvider
+        $state.SelectedOcrModel = [string]$view.OcrModel
+        $state.OcrModels = @($view.OcrModels)
+        $state.SelectedAnalysisProvider = [string]$view.AnalysisProvider
+        $state.SelectedAnalysisModel = [string]$view.AnalysisModel
+        $state.AnalysisModels = @($view.AnalysisModels)
+        $state.SelectedProvider = [string]$view.AnalysisProvider
+        $state.SelectedModel = [string]$view.AnalysisModel
+        $state.AvailableModels = @($view.AnalysisModels)
+        $selectedOcrOption = @(
+            $state.OcrModels |
                 Where-Object {
-                    [string]$_.Provider -eq [string]$state.SelectedProvider -and
-                    [string]$_.Model -eq [string]$state.SelectedModel
+                    [string]$_.Provider -eq [string]$state.SelectedOcrProvider -and
+                    [string]$_.Model -eq [string]$state.SelectedOcrModel
                 } |
                 Select-Object -First 1
         )
-        $modelLabelText = if ($selectedOption.Count -gt 0) {
-            [string]$selectedOption[0].Name
+        $selectedAnalysisOption = @(
+            $state.AnalysisModels |
+                Where-Object {
+                    [string]$_.Provider -eq [string]$state.SelectedAnalysisProvider -and
+                    [string]$_.Model -eq [string]$state.SelectedAnalysisModel
+                } |
+                Select-Object -First 1
+        )
+        $ocrLabelText = if ($selectedOcrOption.Count -gt 0) {
+            [string]$selectedOcrOption[0].Name
         } else {
-            [string]$state.SelectedModel
+            [string]$state.SelectedOcrModel
         }
-        if (-not [string]::IsNullOrWhiteSpace($modelLabelText)) {
-            $state.Model.Text = 'Model: {0} ▾' -f $modelLabelText
+        $analysisLabelText = if ($selectedAnalysisOption.Count -gt 0) {
+            [string]$selectedAnalysisOption[0].Name
         } else {
-            $state.Model.Text = ''
+            [string]$state.SelectedAnalysisModel
         }
-        Update-ResultModelSelector -ResultState $state
-        if ($isTruncated) {
+        $state.OcrModel.Text = Get-ResultModelButtonText -Kind ocr -Name $ocrLabelText
+        $state.AnalysisModel.Text =
+            Get-ResultModelButtonText -Kind analysis -Name $analysisLabelText
+        Update-ResultModelSelector -ResultState $state -Kind 'ocr'
+        Update-ResultModelSelector -ResultState $state -Kind 'analysis'
+        if ($terminalRerun) {
+            $state.Status.ForeColor = $palette.Error
+            $state.Status.Text = $terminalRerunText
+        } elseif ($isTruncated) {
             $state.Status.ForeColor = $palette.Warning
             $state.Status.Text = '已保留译文 · 详细分析达到输出上限'
+        } elseif ($isPartial -and [string]$view.Phase -eq 'ocr') {
+            $state.Status.ForeColor = $palette.Primary
+            $state.Status.Text = '正在识别文字…'
+        } elseif ($isPartial -and -not [bool]$view.HasTranslation) {
+            $state.Status.ForeColor = $palette.Primary
+            $state.Status.Text = '正在翻译原文…'
         } elseif ($isPartial) {
             $state.Status.ForeColor = $palette.Success
             $state.Status.Text = '译文已生成 · 正在补充词义与意思拆解…'
@@ -4561,7 +6998,8 @@ function Update-ResultBubble {
         Apply-ResultInteractionSettings -ResultState $state
         $state.DictionaryLookupReady =
             (-not [string]::IsNullOrWhiteSpace($view.OriginalText)) -and
-            (([int]$view.WordEntryCount -gt 0) -or
+            (-not [string]::IsNullOrWhiteSpace([string]$state.LookupUrl) -or
+                ([int]$view.WordEntryCount -gt 0) -or
                 ([int]$view.LookupEntryCount -gt 0) -or
                 ([int]$view.LookupSegmentCount -gt 0))
         if ($null -ne $form -and -not $form.IsDisposed -and -not $state.IsMinimized) {
@@ -4600,9 +7038,16 @@ function Update-ResultBubble {
         $display = '分析失败。' + [Environment]::NewLine + [Environment]::NewLine + $errorText.Trim()
         $state.WordRichText = ''
         $state.MeaningRichText = ''
+        $state.WordEntries = @()
+        $state.WordRenderEntries = @()
+        $state.LookupUrl = ''
+        $state.LookupCache = @{}
+        $state.DictionaryLookupCache = @{}
+        $state.ProgressiveLookups = @{}
+        $state.ActiveLookupKey = ''
         $state.WordBody.Text = '没有可用的单词释义。'
         $state.MeaningBody.Text = '没有可用的意思拆解。'
-        Set-ResultWordSources -ResultState $state -Entries @()
+        Set-ResultWordTags -ResultState $state -Entries @()
         $state.Body.ForeColor = $palette.Text
         $state.Body.Text = $display
         $state.Body.SelectionStart = 0
@@ -4619,15 +7064,26 @@ function Update-ResultBubble {
         $state.SourceTypeBadge.FitToText()
         $state.Status.Text = '分析失败'
         $state.Status.ForeColor = $palette.Error
+        $state.SelectedOcrProvider = ''
+        $state.SelectedOcrModel = ''
+        $state.SelectedAnalysisProvider = ''
+        $state.SelectedAnalysisModel = ''
         $state.SelectedProvider = ''
         $state.SelectedModel = ''
+        $state.OcrModels = @()
+        $state.AnalysisModels = @()
         $state.AvailableModels = @()
-        if ($null -ne $state.ModelMenu) {
-            $state.ModelMenu.Dispose()
-            $state.ModelMenu = $null
+        foreach ($menuProperty in @('OcrModelMenu', 'AnalysisModelMenu')) {
+            if ($null -ne $state[$menuProperty]) {
+                $state[$menuProperty].Dispose()
+                $state[$menuProperty] = $null
+            }
         }
-        $state.Model.Text = ''
-        $state.Model.Enabled = $false
+        $state.ModelMenu = $null
+        $state.OcrModel.Text = ''
+        $state.AnalysisModel.Text = ''
+        $state.OcrModel.Enabled = $false
+        $state.AnalysisModel.Enabled = $false
         $state.ClipboardText = $display
         $state.Copy.Enabled = $true
         $state.ResultReady = $true
@@ -4891,8 +7347,47 @@ namespace DshCapture
         private const int SM_CXVIRTUALSCREEN = 78;
         private const int SM_CYVIRTUALSCREEN = 79;
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeScreenPoint
+        {
+            public int X;
+            public int Y;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(
+            NativeScreenPoint point,
+            uint flags
+        );
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(
+            IntPtr monitor,
+            int dpiType,
+            out uint dpiX,
+            out uint dpiY
+        );
+
+        public static uint GetDpiForPoint(int x, int y)
+        {
+            const uint MONITOR_DEFAULTTONEAREST = 2;
+            const int MDT_EFFECTIVE_DPI = 0;
+            NativeScreenPoint point = new NativeScreenPoint();
+            point.X = x;
+            point.Y = y;
+            IntPtr monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            if (monitor == IntPtr.Zero) return 0;
+            uint dpiX;
+            uint dpiY;
+            if (GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out dpiX, out dpiY) != 0)
+            {
+                return 0;
+            }
+            return dpiX;
+        }
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr window);
@@ -4925,6 +7420,31 @@ namespace DshCapture
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(
+            IntPtr window,
+            int message,
+            IntPtr wParam,
+            ref NativeScreenPoint point
+        );
+
+        public static Point GetRichTextScrollPosition(IntPtr window)
+        {
+            const int EM_GETSCROLLPOS = 0x04DD;
+            NativeScreenPoint point = new NativeScreenPoint();
+            SendMessage(window, EM_GETSCROLLPOS, IntPtr.Zero, ref point);
+            return new Point(point.X, point.Y);
+        }
+
+        public static void SetRichTextScrollPosition(IntPtr window, int x, int y)
+        {
+            const int EM_SETSCROLLPOS = 0x04DE;
+            NativeScreenPoint point = new NativeScreenPoint();
+            point.X = x;
+            point.Y = y;
+            SendMessage(window, EM_SETSCROLLPOS, IntPtr.Zero, ref point);
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RegisterHotKey(IntPtr window, int id, int modifiers, int virtualKey);
@@ -5280,6 +7800,8 @@ namespace DshCapture
     {
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_NCHITTEST = 0x0084;
+        private const int WM_ENTERSIZEMOVE = 0x0231;
+        private const int WM_EXITSIZEMOVE = 0x0232;
         private const int VK_ESCAPE = 0x1B;
         private const int CS_DROPSHADOW = 0x00020000;
         private const int HTCLIENT = 1;
@@ -5295,6 +7817,9 @@ namespace DshCapture
         private float cornerRadius = 10.0f;
         private Color cardBorderColor = Color.FromArgb(220, 229, 240);
         private bool resizeEnabled = true;
+        private bool userWindowMoveActive = false;
+
+        public event EventHandler UserResizeCompleted;
 
         public ResultBubbleForm()
         {
@@ -5429,6 +7954,18 @@ namespace DshCapture
 
         protected override void WndProc(ref Message message)
         {
+            if (message.Msg == WM_ENTERSIZEMOVE && resizeEnabled &&
+                WindowState == FormWindowState.Normal)
+            {
+                userWindowMoveActive = true;
+            }
+            bool notifyResizeCompleted = message.Msg == WM_EXITSIZEMOVE &&
+                userWindowMoveActive && resizeEnabled &&
+                WindowState == FormWindowState.Normal;
+            if (message.Msg == WM_EXITSIZEMOVE)
+            {
+                userWindowMoveActive = false;
+            }
             if (message.Msg == WM_NCHITTEST && resizeEnabled &&
                 WindowState == FormWindowState.Normal)
             {
@@ -5454,6 +7991,11 @@ namespace DshCapture
                 return;
             }
             base.WndProc(ref message);
+            if (notifyResizeCompleted && !IsDisposed)
+            {
+                EventHandler handler = UserResizeCompleted;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
         }
     }
 

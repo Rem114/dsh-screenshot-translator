@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import test from "node:test";
 
@@ -103,6 +104,10 @@ async function createHarness(options = {}) {
   const dataDir = path.join(root, "state");
   const dictionaryDataDir = path.join(root, "plugin-data", "dictionaries");
   const bundledDictionaryDir = path.join(root, "bundled-dictionaries");
+  if (options.blockDictionaryDataDir) {
+    await fs.mkdir(path.dirname(dictionaryDataDir), { recursive: true });
+    await fs.writeFile(dictionaryDataDir, "blocks dictionary initialization", "utf8");
+  }
   if (options.bundledDictionaryFiles) {
     await fs.mkdir(bundledDictionaryDir, { recursive: true });
     for (const [name, content] of Object.entries(options.bundledDictionaryFiles)) {
@@ -216,6 +221,9 @@ async function createHarness(options = {}) {
       },
     },
     webServer: {
+      getOrigin() {
+        return "http://127.0.0.1:64173";
+      },
       register(route) {
         assert.equal(route.kind, "exact");
         assert.equal(routes.has(route.path), false);
@@ -314,6 +322,8 @@ test("models aggregate every provider, mark unknown images, and save the image-c
   assert.equal(models.body.defaultSelection.model, "vision-pro");
   assert.equal(models.body.defaultSelection.reasoningEffort, "");
   assert.equal(models.body.defaultSelection.source, "agent-default");
+  assert.equal(models.body.defaultAnalysisSelection.provider, "beta");
+  assert.equal(models.body.defaultAnalysisSelection.model, "vision-pro");
 
   const saved = JSON.parse(
     await fs.readFile(path.join(harness.dataDir, "settings.json"), "utf8"),
@@ -331,6 +341,11 @@ test("settings route validates method, content type, schema, body limit, and wri
   const settings = await harness.call("/dsh-screenshot-translator/settings");
   assert.equal(settings.status, 200);
   assert.equal(settings.body.settings.provider, "beta");
+  assert.equal(settings.body.settings.model, "vision-pro");
+  assert.equal(settings.body.settings.ocrProvider, "beta");
+  assert.equal(settings.body.settings.ocrModel, "vision-pro");
+  assert.equal(settings.body.settings.analysisProvider, "beta");
+  assert.equal(settings.body.settings.analysisModel, "vision-pro");
   assert.equal(settings.body.settings.showBubble, true);
   assert.equal(settings.body.settings.hoverLookup, true);
   assert.equal(settings.body.settings.selectionLookup, true);
@@ -385,13 +400,37 @@ test("settings route validates method, content type, schema, body limit, and wri
   assert.equal(invalidFont.status, 400);
   assert.equal(invalidFont.body.code, "INVALID_FONT_SCALE");
 
-  const textOnlyModel = await harness.call("/dsh-screenshot-translator/settings", {
+  const textOnlyOcr = await harness.call("/dsh-screenshot-translator/settings", {
+    method: "POST",
+    body: JSON.stringify({
+      ocrProvider: "alpha",
+      ocrModel: "text-basic",
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(textOnlyOcr.status, 400);
+  assert.equal(textOnlyOcr.body.code, "MODEL_DOES_NOT_SUPPORT_IMAGES");
+
+  const incompleteOcr = await harness.call("/dsh-screenshot-translator/settings", {
+    method: "POST",
+    body: JSON.stringify({ ocrProvider: "alpha" }),
+    contentType: "application/json",
+  });
+  assert.equal(incompleteOcr.status, 400);
+  assert.equal(incompleteOcr.body.code, "INCOMPLETE_MODEL_SELECTION");
+
+  const legacyAnalysisAlias = await harness.call("/dsh-screenshot-translator/settings", {
     method: "POST",
     body: JSON.stringify({ provider: "alpha", model: "text-basic" }),
     contentType: "application/json",
   });
-  assert.equal(textOnlyModel.status, 400);
-  assert.equal(textOnlyModel.body.code, "MODEL_DOES_NOT_SUPPORT_IMAGES");
+  assert.equal(legacyAnalysisAlias.status, 200, JSON.stringify(legacyAnalysisAlias.body));
+  assert.equal(legacyAnalysisAlias.body.settings.provider, "alpha");
+  assert.equal(legacyAnalysisAlias.body.settings.model, "text-basic");
+  assert.equal(legacyAnalysisAlias.body.settings.analysisProvider, "alpha");
+  assert.equal(legacyAnalysisAlias.body.settings.analysisModel, "text-basic");
+  assert.equal(legacyAnalysisAlias.body.settings.ocrProvider, "beta");
+  assert.equal(legacyAnalysisAlias.body.settings.ocrModel, "vision-pro");
 
   const oversized = makeRequest({
     method: "POST",
@@ -410,8 +449,10 @@ test("settings route validates method, content type, schema, body limit, and wri
     method: "POST",
     body: JSON.stringify({
       hotkey: "Ctrl+Alt+Shift+Semicolon",
-      provider: "beta",
-      model: "vision-pro",
+      ocrProvider: "alpha",
+      ocrModel: "vision-lite",
+      analysisProvider: "alpha",
+      analysisModel: "text-basic",
       reasoningEffort: "medium",
       showBubble: false,
       hoverLookup: false,
@@ -424,6 +465,12 @@ test("settings route validates method, content type, schema, body limit, and wri
   assert.equal(valid.status, 200);
   assert.equal(valid.body.ok, true);
   assert.equal(valid.body.settings.hotkey, "Ctrl+Alt+Shift+Semicolon");
+  assert.equal(valid.body.settings.ocrProvider, "alpha");
+  assert.equal(valid.body.settings.ocrModel, "vision-lite");
+  assert.equal(valid.body.settings.analysisProvider, "alpha");
+  assert.equal(valid.body.settings.analysisModel, "text-basic");
+  assert.equal(valid.body.settings.provider, "alpha");
+  assert.equal(valid.body.settings.model, "text-basic");
   assert.equal(valid.body.settings.showBubble, false);
   assert.equal(valid.body.settings.hoverLookup, false);
   assert.equal(valid.body.settings.selectionLookup, true);
@@ -447,6 +494,12 @@ test("settings route validates method, content type, schema, body limit, and wri
   assert.equal(savedSettings.hoverLookup, false);
   assert.equal(savedSettings.selectionLookup, true);
   assert.equal(savedSettings.fontScale, 125);
+  assert.equal(savedSettings.ocrProvider, "alpha");
+  assert.equal(savedSettings.ocrModel, "vision-lite");
+  assert.equal(savedSettings.analysisProvider, "alpha");
+  assert.equal(savedSettings.analysisModel, "text-basic");
+  assert.equal(savedSettings.provider, "alpha");
+  assert.equal(savedSettings.model, "text-basic");
   const helperConfig = JSON.parse(
     await fs.readFile(path.join(harness.dataDir, "helper-config.json"), "utf8"),
   );
@@ -637,12 +690,416 @@ while ($true) {
   assert.equal(saved.fontScale, 125);
   assert.equal(saved.provider, "alpha");
   assert.equal(saved.model, "vision-lite");
+  assert.equal(saved.analysisProvider, "alpha");
+  assert.equal(saved.analysisModel, "vision-lite");
+  assert.equal(saved.ocrProvider, "beta");
+  assert.equal(saved.ocrModel, "vision-pro");
   const status = await harness.call("/dsh-screenshot-translator/status");
   assert.equal(status.body.settings.hoverLookup, false);
   assert.equal(status.body.settings.selectionLookup, true);
   assert.equal(status.body.settings.fontScale, 125);
   assert.equal(status.body.settings.provider, "alpha");
   assert.equal(status.body.settings.model, "vision-lite");
+  assert.equal(status.body.settings.analysisProvider, "alpha");
+  assert.equal(status.body.settings.analysisModel, "vision-lite");
+});
+
+test("live model events rerun only the affected stages without another screenshot", async (t) => {
+  const fakeHelperScript = String.raw`
+param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F23')
+$png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+$capturePath = Join-Path $StateDir 'capture-rerun-test-0001.png'
+[IO.File]::WriteAllBytes($capturePath, $png)
+[Console]::Out.WriteLine((@{ type='ready'; hotkey='Ctrl+Alt+Shift+F23' } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ type='model-settings'; ocrProvider='alpha'; ocrModel='vision-lite'; analysisProvider='alpha'; analysisModel='text-basic' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 350
+[Console]::Out.WriteLine((@{ type='capture'; id='rerun-test-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 1300
+[Console]::Out.WriteLine((@{ type='model-settings'; id='rerun-test-0001'; analysisProvider='beta'; analysisModel='vision-pro' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 1300
+[Console]::Out.WriteLine((@{ type='model-settings'; id='rerun-test-0001'; ocrProvider='beta'; ocrModel='vision-pro' } | ConvertTo-Json -Compress))
+while ($true) {
+  Start-Sleep -Milliseconds 100
+  $control = Join-Path $StateDir 'helper-control.json'
+  if (Test-Path $control) {
+    try {
+      $command = Get-Content -Raw $control | ConvertFrom-Json
+      Remove-Item -LiteralPath $control -Force
+      if ($command.action -eq 'exit') {
+        [Console]::Out.WriteLine('{"type":"exit"}')
+        exit 0
+      }
+    } catch {}
+  }
+}
+`;
+  const calls = [];
+  const harness = await createHarness({
+    fakeHelperScript,
+    stream(request) {
+      const system = String(request.system || "");
+      const stage = system.includes("截图文字识别器")
+        ? "ocr"
+        : system.includes("多语种翻译")
+          ? "translation"
+          : system.includes("多语种阅读理解教练")
+            ? "meaning"
+            : "unknown";
+      calls.push({ stage, provider: request.provider, model: request.model });
+      return (async function* modelStream() {
+        if (stage === "ocr") {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({
+              sourceLanguage: "en",
+              sourceType: "sentence",
+              recognizedText: "The swift fox.",
+            }),
+          };
+        } else if (stage === "translation") {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ translationZh: "敏捷的狐狸。" }),
+          };
+        } else if (stage === "meaning") {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ explanation: "这是在描写一只敏捷的狐狸。" }),
+          };
+        } else {
+          throw new Error("unknown model stage");
+        }
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const resultPath = path.join(harness.dataDir, "result-rerun-test-0001.json");
+  const deadline = Date.now() + 7_000;
+  let result = null;
+  while (Date.now() < deadline) {
+    result = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
+    if (
+      result?.partial === false
+      && result?.revision >= 3
+      && result?.ocrModel === "vision-pro"
+      && result?.analysisModel === "vision-pro"
+    ) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(result?.partial, false, JSON.stringify(result));
+  assert.equal(result.revision, 3);
+  assert.equal(result.ocrProvider, "beta");
+  assert.equal(result.ocrModel, "vision-pro");
+  assert.equal(result.analysisProvider, "beta");
+  assert.equal(result.analysisModel, "vision-pro");
+  assert.equal(result.wordLookup.state, "deferred");
+  assert.deepEqual(result.structured.words, []);
+  assert.equal(harness.savedImages.length, 1);
+
+  const ocrCalls = calls.filter((entry) => entry.stage === "ocr");
+  const analysisCalls = calls.filter((entry) => entry.stage !== "ocr");
+  assert.deepEqual(
+    ocrCalls.map((entry) => `${entry.provider}/${entry.model}`),
+    ["alpha/vision-lite", "beta/vision-pro"],
+  );
+  assert.equal(analysisCalls.length, 6, JSON.stringify(calls));
+  assert.deepEqual(
+    analysisCalls.slice(0, 2).map((entry) => `${entry.provider}/${entry.model}`),
+    ["alpha/text-basic", "alpha/text-basic"],
+  );
+  assert.deepEqual(
+    analysisCalls.slice(2, 4).map((entry) => `${entry.provider}/${entry.model}`),
+    ["beta/vision-pro", "beta/vision-pro"],
+  );
+  assert.deepEqual(
+    analysisCalls.slice(4).map((entry) => `${entry.provider}/${entry.model}`),
+    ["beta/vision-pro", "beta/vision-pro"],
+  );
+});
+
+test("a failed live rerun writes a terminal error payload for the result window", async (t) => {
+  const fakeHelperScript = String.raw`
+param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F21')
+$png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+$capturePath = Join-Path $StateDir 'capture-rerun-error-0001.png'
+[IO.File]::WriteAllBytes($capturePath, $png)
+[Console]::Out.WriteLine((@{ type='ready'; hotkey='Ctrl+Alt+Shift+F21' } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ type='model-settings'; ocrProvider='alpha'; ocrModel='vision-lite'; analysisProvider='alpha'; analysisModel='text-basic' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 250
+[Console]::Out.WriteLine((@{ type='capture'; id='rerun-error-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 900
+[Console]::Out.WriteLine((@{ type='model-settings'; id='rerun-error-0001'; analysisProvider='beta'; analysisModel='vision-pro' } | ConvertTo-Json -Compress))
+while ($true) {
+  Start-Sleep -Milliseconds 100
+  $control = Join-Path $StateDir 'helper-control.json'
+  if (Test-Path $control) {
+    try {
+      $command = Get-Content -Raw $control | ConvertFrom-Json
+      Remove-Item -LiteralPath $control -Force
+      if ($command.action -eq 'exit') {
+        [Console]::Out.WriteLine('{"type":"exit"}')
+        exit 0
+      }
+    } catch {}
+  }
+}
+`;
+  const harness = await createHarness({
+    fakeHelperScript,
+    stream(request) {
+      const system = String(request.system || "");
+      return (async function* modelStream() {
+        if (system.includes("截图文字识别器")) {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({
+              sourceLanguage: "en",
+              sourceType: "sentence",
+              recognizedText: "The retry target.",
+            }),
+          };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (request.provider === "beta") {
+          yield {
+            type: "finish",
+            reason: {
+              kind: "aborted",
+              failure: { message: "rerun aborted upstream", code: "MODEL_ABORTED" },
+            },
+          };
+          return;
+        }
+        if (system.includes("多语种翻译")) {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ translationZh: "重试目标。" }),
+          };
+        } else {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ explanation: "这是重试的初始结果。" }),
+          };
+        }
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const resultPath = path.join(harness.dataDir, "result-rerun-error-0001.json");
+  const deadline = Date.now() + 5_000;
+  let result = null;
+  while (Date.now() < deadline) {
+    result = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
+    if (result?.terminal === true) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(result?.ok, false, JSON.stringify(result));
+  assert.equal(result.terminal, true);
+  assert.equal(result.partial, false);
+  assert.equal(result.phase, "error");
+  assert.equal(result.status, "error");
+  assert.equal(result.revision, 2);
+  assert.equal(result.rerun, true);
+  assert.equal(result.aborted, true);
+  assert.equal(result.analysisProvider, "beta");
+  assert.equal(result.analysisModel, "vision-pro");
+  assert.equal(result.code, "MODEL_ABORTED");
+  assert.match(result.error, /rerun aborted upstream/);
+});
+
+test("result-window-closed invalidates the live capture and aborts its rerun", async (t) => {
+  const fakeHelperScript = String.raw`
+param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F20')
+$png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+$capturePath = Join-Path $StateDir 'capture-window-close-0001.png'
+[IO.File]::WriteAllBytes($capturePath, $png)
+[Console]::Out.WriteLine((@{ type='ready'; hotkey='Ctrl+Alt+Shift+F20' } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ type='model-settings'; ocrProvider='alpha'; ocrModel='vision-lite'; analysisProvider='alpha'; analysisModel='text-basic' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 250
+[Console]::Out.WriteLine((@{ type='capture'; id='window-close-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 650
+[Console]::Out.WriteLine((@{ type='model-settings'; id='window-close-0001'; analysisProvider='beta'; analysisModel='vision-pro' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 500
+[Console]::Out.WriteLine((@{ type='result-window-closed'; id='window-close-0001' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 400
+[Console]::Out.WriteLine((@{ type='model-settings'; id='window-close-0001'; analysisProvider='alpha'; analysisModel='text-basic' } | ConvertTo-Json -Compress))
+while ($true) {
+  Start-Sleep -Milliseconds 100
+  $control = Join-Path $StateDir 'helper-control.json'
+  if (Test-Path $control) {
+    try {
+      $command = Get-Content -Raw $control | ConvertFrom-Json
+      Remove-Item -LiteralPath $control -Force
+      if ($command.action -eq 'exit') {
+        [Console]::Out.WriteLine('{"type":"exit"}')
+        exit 0
+      }
+    } catch {}
+  }
+}
+`;
+  const calls = [];
+  let abortedStreams = 0;
+  const harness = await createHarness({
+    fakeHelperScript,
+    stream(request) {
+      const system = String(request.system || "");
+      calls.push({ system, provider: request.provider, model: request.model });
+      return (async function* modelStream() {
+        if (system.includes("截图文字识别器")) {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({
+              sourceLanguage: "en",
+              sourceType: "sentence",
+              recognizedText: "The close target.",
+            }),
+          };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (request.provider === "beta") {
+          await new Promise((resolve) => {
+            if (request.signal.aborted) {
+              abortedStreams += 1;
+              resolve();
+              return;
+            }
+            request.signal.addEventListener("abort", () => {
+              abortedStreams += 1;
+              resolve();
+            }, { once: true });
+          });
+          throw new Error("rerun cancelled");
+        }
+        if (system.includes("多语种翻译")) {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ translationZh: "关闭目标。" }),
+          };
+        } else {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ explanation: "这是初始分析。" }),
+          };
+        }
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal(abortedStreams, 2);
+  assert.equal(calls.length, 5, JSON.stringify(calls));
+  assert.equal(calls.slice(0, 3).every((entry) => entry.provider === "alpha"), true);
+  assert.equal(calls.slice(3).every((entry) => entry.provider === "beta"), true);
+  const result = JSON.parse(
+    await fs.readFile(path.join(harness.dataDir, "result-window-close-0001.json"), "utf8"),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.phase, "complete");
+  assert.equal(result.revision, 1);
+  assert.equal(result.terminal, undefined);
+});
+
+test("a startup close prevents the capture from registering or accepting reruns", async (t) => {
+  const fakeHelperScript = String.raw`
+param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F19')
+$png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+$capturePath = Join-Path $StateDir 'capture-startup-close-0001.png'
+[IO.File]::WriteAllBytes($capturePath, $png)
+[Console]::Out.WriteLine((@{ type='ready'; hotkey='Ctrl+Alt+Shift+F19' } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ type='model-settings'; ocrProvider='alpha'; ocrModel='vision-lite'; analysisProvider='alpha'; analysisModel='text-basic' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 250
+[Console]::Out.WriteLine((@{ type='capture'; id='startup-close-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ type='result-window-closed'; id='startup-close-0001' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 250
+[Console]::Out.WriteLine((@{ type='capture'; id='startup-close-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 450
+[Console]::Out.WriteLine((@{ type='model-settings'; id='startup-close-0001'; analysisProvider='beta'; analysisModel='vision-pro' } | ConvertTo-Json -Compress))
+while ($true) {
+  Start-Sleep -Milliseconds 100
+  $control = Join-Path $StateDir 'helper-control.json'
+  if (Test-Path $control) {
+    try {
+      $command = Get-Content -Raw $control | ConvertFrom-Json
+      Remove-Item -LiteralPath $control -Force
+      if ($command.action -eq 'exit') {
+        [Console]::Out.WriteLine('{"type":"exit"}')
+        exit 0
+      }
+    } catch {}
+  }
+}
+`;
+  const calls = [];
+  const harness = await createHarness({
+    fakeHelperScript,
+    stream(request) {
+      calls.push({
+        system: String(request.system || ""),
+        provider: request.provider,
+        model: request.model,
+      });
+      return (async function* modelStream() {
+        await new Promise((resolve) => {
+          if (request.signal.aborted) {
+            resolve();
+            return;
+          }
+          request.signal.addEventListener("abort", resolve, { once: true });
+          setTimeout(resolve, 150);
+        });
+        if (request.signal.aborted) throw new Error("startup capture closed");
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({
+            sourceLanguage: "en",
+            sourceType: "sentence",
+            recognizedText: "This result should stay closed.",
+          }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  await new Promise((resolve) => setTimeout(resolve, 1_400));
+  assert.equal(
+    calls.some((entry) => entry.system.includes("多语种翻译")),
+    false,
+    JSON.stringify(calls),
+  );
+  assert.equal(
+    calls.some((entry) => entry.system.includes("多语种阅读理解教练")),
+    false,
+    JSON.stringify(calls),
+  );
+  assert.equal(
+    calls.some((entry) => entry.provider === "beta"),
+    false,
+    JSON.stringify(calls),
+  );
+  const resultPath = path.join(harness.dataDir, "result-startup-close-0001.json");
+  const result = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
+  assert.equal(result, null);
 });
 
 test("dictionary route accepts ECDICT CSV and exposes English-to-Chinese entries", async (t) => {
@@ -667,6 +1124,364 @@ test("dictionary route accepts ECDICT CSV and exposes English-to-Chinese entries
   assert.equal(imported.body.item.language, "en");
   assert.equal(imported.body.item.termCount, 1);
   assert.match(imported.body.item.archiveFile, /\.csv$/);
+});
+
+test("dictionaryOnly reports unavailable dictionaries as retryable errors while normal lookup keeps the model result", async (t) => {
+  let modelCalls = 0;
+  const harness = await createHarness({
+    blockDictionaryDataDir: true,
+    stream() {
+      modelCalls += 1;
+      return (async function* modelStream() {
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({
+            words: [{
+              word: "quick",
+              dictionaryForm: "quick",
+              meaningsZh: ["动作很快"],
+            }],
+          }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const status = await harness.call("/dsh-screenshot-translator/status");
+  assert.equal(status.body.dictionaries.ready, false);
+
+  const dictionaryOnly = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryOnly.status, 503, JSON.stringify(dictionaryOnly.body));
+  assert.equal(dictionaryOnly.body.ok, false);
+  assert.equal(dictionaryOnly.body.code, "DICTIONARY_LOOKUP_FAILED");
+  assert.equal(modelCalls, 0);
+
+  const normal = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      context: "The quick fox.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(normal.status, 200, JSON.stringify(normal.body));
+  assert.equal(normal.body.state, "resolved");
+  assert.deepEqual(normal.body.word.modelMeaningsZh, ["动作很快"]);
+  assert.equal(normal.body.word.dictionarySource, "");
+  assert.equal(modelCalls, 1);
+});
+
+test("dictionaryOnly surfaces SQLite lookup failures while normal lookup remains resilient", async (t) => {
+  let modelCalls = 0;
+  const harness = await createHarness({
+    stream() {
+      modelCalls += 1;
+      return (async function* modelStream() {
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({
+            words: [{
+              word: "quick",
+              dictionaryForm: "quick",
+              meaningsZh: ["这里表示迅速"],
+            }],
+          }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const database = new DatabaseSync(
+    path.join(harness.dictionaryDataDir, "dictionaries.sqlite3"),
+  );
+  database.exec("DROP TABLE terms");
+  database.close();
+
+  const dictionaryOnly = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryOnly.status, 503, JSON.stringify(dictionaryOnly.body));
+  assert.equal(dictionaryOnly.body.code, "DICTIONARY_LOOKUP_FAILED");
+  assert.match(dictionaryOnly.body.error, /本地词典查询失败/);
+  assert.equal(modelCalls, 0);
+
+  const normal = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      context: "The quick fox.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(normal.status, 200, JSON.stringify(normal.body));
+  assert.deepEqual(normal.body.word.modelMeaningsZh, ["这里表示迅速"]);
+  assert.equal(normal.body.word.dictionarySource, "");
+  assert.equal(modelCalls, 1);
+});
+
+test("word-lookup returns the analysis model context meaning with optional dictionary enrichment", async (t) => {
+  const calls = [];
+  const harness = await createHarness({
+    stream(request) {
+      const system = String(request.system || "");
+      const userText = request.messages?.[0]?.content
+        ?.map((part) => part.text || "")
+        .join("\n") || "";
+      calls.push({ request, system, userText });
+      return (async function* modelStream() {
+        if (!system.includes("多语种词汇助手")) {
+          throw new Error("unexpected model stage");
+        }
+        const isUnknown = userText.includes("目标：quickly");
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({
+            words: [{
+              word: isUnknown ? "quickly" : "quick",
+              dictionaryForm: isUnknown ? "quickly" : "quick",
+              phonetic: isUnknown ? "ˈkwɪkli" : "kwɪk",
+              partOfSpeech: isUnknown ? "副词" : "形容词",
+              meaningsZh: isUnknown ? ["在此处表示动作发生得很快"] : ["这里指动作迅速"],
+              definitionEn: isUnknown ? "at a fast speed" : "moving fast",
+            }],
+          }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+      })();
+    },
+  });
+  t.after(() => harness.close());
+  const csv = [
+    "id,word,sw,phonetic,definition,translation,pos,collins,oxford,tag,bnc,frq,exchange,detail,audio",
+    "1,quick,quick,kwɪk,\"moving fast\",\"快的；敏捷的\",adj:100,5,1,cet4,1000,900,,,",
+  ].join("\n");
+  const imported = await harness.call("/dsh-screenshot-translator/dictionaries", {
+    method: "POST",
+    body: csv,
+    contentType: "text/csv",
+    headers: {
+      "x-dictionary-filename": encodeURIComponent("ecdict.csv"),
+    },
+  });
+  assert.equal(imported.status, 201, JSON.stringify(imported.body));
+
+  const dictionaryHit = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryHit.status, 200, JSON.stringify(dictionaryHit.body));
+  assert.equal(dictionaryHit.body.state, "dictionary");
+  assert.equal(dictionaryHit.body.dictionaryOnly, true);
+  assert.equal(dictionaryHit.body.word.word, "quick");
+  assert.equal(dictionaryHit.body.word.dictionarySource, "ECDICT");
+  assert.deepEqual(dictionaryHit.body.word.modelMeaningsZh, []);
+  assert.deepEqual(dictionaryHit.body.words, [dictionaryHit.body.word]);
+  assert.equal(calls.length, 0);
+
+  const dictionaryMiss = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quickly",
+      sourceLanguage: "en",
+      dictionaryOnly: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(dictionaryMiss.status, 200, JSON.stringify(dictionaryMiss.body));
+  assert.equal(dictionaryMiss.body.state, "miss");
+  assert.equal(dictionaryMiss.body.dictionaryOnly, true);
+  assert.equal(dictionaryMiss.body.word, null);
+  assert.deepEqual(dictionaryMiss.body.words, []);
+  assert.equal(calls.length, 0);
+
+  const invalidDictionaryOnly = await harness.call(
+    "/dsh-screenshot-translator/word-lookup",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        text: "quick",
+        sourceLanguage: "en",
+        dictionaryOnly: "yes",
+      }),
+      contentType: "application/json",
+    },
+  );
+  assert.equal(invalidDictionaryOnly.status, 400);
+  assert.equal(
+    invalidDictionaryOnly.body.code,
+    "INVALID_WORD_LOOKUP_DICTIONARY_ONLY",
+  );
+  assert.equal(calls.length, 0);
+
+  const matched = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      context: "The quick fox jumps.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+      dictionaryOnly: false,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(matched.status, 200, JSON.stringify(matched.body));
+  assert.equal(matched.body.state, "resolved");
+  assert.equal(matched.body.dictionaryOnly, false);
+  assert.equal(matched.body.provider, "alpha");
+  assert.equal(matched.body.model, "text-basic");
+  assert.equal(matched.body.word.word, "quick");
+  assert.deepEqual(matched.body.words, [matched.body.word]);
+  assert.deepEqual(matched.body.word.modelMeaningsZh, ["这里指动作迅速"]);
+  assert.equal(matched.body.word.contextMeaningZh, "这里指动作迅速");
+  assert.match(matched.body.word.meaningsZh.join(" "), /快的|敏捷的/);
+  assert.equal(matched.body.word.dictionarySource, "ECDICT");
+  assert.equal(calls[0].request.provider, "alpha");
+  assert.equal(calls[0].request.model, "text-basic");
+  assert.equal(
+    calls[0].request.messages[0].content.some((part) => part.type === "image"),
+    false,
+  );
+
+  const unmatched = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quickly",
+      context: "The fox quickly ran away.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(unmatched.status, 200, JSON.stringify(unmatched.body));
+  assert.deepEqual(unmatched.body.word.modelMeaningsZh, ["在此处表示动作发生得很快"]);
+  assert.deepEqual(unmatched.body.word.meaningsZh, []);
+  assert.equal(unmatched.body.word.contextMeaningZh, "在此处表示动作发生得很快");
+  assert.equal(unmatched.body.word.dictionarySource, "");
+  assert.equal(unmatched.body.word.dictionaryHeadword, "");
+
+  const longContext = `quick ${"汉".repeat(19_994)}`;
+  const unicodeBody = JSON.stringify({
+    text: "quick",
+    context: longContext,
+    sourceLanguage: "en",
+    provider: "alpha",
+    model: "text-basic",
+  });
+  assert.ok(Buffer.byteLength(unicodeBody) > 32 * 1024);
+  const unicodeContext = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: unicodeBody,
+    contentType: "application/json",
+  });
+  assert.equal(unicodeContext.status, 200, JSON.stringify(unicodeContext.body));
+
+  const oversizedRequest = makeRequest({
+    method: "POST",
+    body: "{}",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(256 * 1024 + 1),
+    },
+  });
+  const oversizedResponse = makeResponse();
+  await harness.routes.get("/dsh-screenshot-translator/word-lookup")(
+    oversizedRequest,
+    oversizedResponse,
+  );
+  assert.equal(oversizedResponse.statusCode, 413);
+  assert.equal(JSON.parse(oversizedResponse.body).code, "BODY_TOO_LARGE");
+
+  const invalid = await harness.call("/dsh-screenshot-translator/word-lookup", {
+    method: "POST",
+    body: JSON.stringify({
+      text: "quick",
+      context: "The quick fox.",
+      sourceLanguage: "en",
+      provider: "alpha",
+      model: "text-basic",
+      extra: true,
+    }),
+    contentType: "application/json",
+  });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.code, "INVALID_WORD_LOOKUP_BODY");
+});
+
+test("word-lookup aborts its model request when the caller disconnects", async (t) => {
+  let sawAbort = false;
+  const harness = await createHarness({
+    stream(request) {
+      return (async function* cancellableStream() {
+        await new Promise((resolve) => {
+          const finish = () => {
+            sawAbort = true;
+            resolve();
+          };
+          if (request.signal.aborted) finish();
+          else request.signal.addEventListener("abort", finish, { once: true });
+        });
+        throw new Error("aborted");
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const body = JSON.stringify({
+    text: "quick",
+    context: "The quick fox.",
+    sourceLanguage: "en",
+    provider: "alpha",
+    model: "text-basic",
+  });
+  const request = makeRequest({
+    method: "POST",
+    body,
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body)),
+    },
+  });
+  const response = makeResponse();
+  const pending = harness.routes.get("/dsh-screenshot-translator/word-lookup")(request, response);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  request.emit("aborted");
+  await pending;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(sawAbort, true);
 });
 
 test("routes make a missing helper explicit and recent/open keep a stable JSON contract", async (t) => {
@@ -720,15 +1535,145 @@ test("routes make a missing helper explicit and recent/open keep a stable JSON c
   assert.equal(malformedOpen.body.code, "INVALID_OPEN_BODY");
 });
 
-test("word and meaning requests publish independently instead of leaving a finished tab waiting", async (t) => {
+test("capture runs OCR first, analyzes without the image, and defers word definitions", async (t) => {
   const fakeHelperScript = String.raw`
 param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F24')
 $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
-$capturePath = Join-Path $StateDir 'capture-latency-test-0001.png'
+$capturePath = Join-Path $StateDir 'capture-pipeline-test-0001.png'
 [IO.File]::WriteAllBytes($capturePath, $png)
 [Console]::Out.WriteLine((@{ type='ready'; hotkey='Ctrl+Alt+Shift+F24' } | ConvertTo-Json -Compress))
-Start-Sleep -Milliseconds 120
-[Console]::Out.WriteLine((@{ type='capture'; id='latency-test-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ type='model-settings'; ocrProvider='beta'; ocrModel='vision-pro'; analysisProvider='alpha'; analysisModel='text-basic' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 400
+[Console]::Out.WriteLine((@{ type='capture'; id='pipeline-test-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
+while ($true) {
+  Start-Sleep -Milliseconds 100
+  $control = Join-Path $StateDir 'helper-control.json'
+  if (Test-Path $control) {
+    try {
+      $command = Get-Content -Raw $control | ConvertFrom-Json
+      Remove-Item -LiteralPath $control -Force
+      if ($command.action -eq 'exit') {
+        [Console]::Out.WriteLine('{"type":"exit"}')
+        exit 0
+      }
+    } catch {}
+  }
+}
+`;
+  const calls = [];
+  const harness = await createHarness({
+    fakeHelperScript,
+    stream(request) {
+      const system = String(request.system || "");
+      const content = request.messages?.[0]?.content || [];
+      calls.push({
+        system,
+        provider: request.provider,
+        model: request.model,
+        hasImage: content.some((part) => part.type === "image"),
+      });
+      return (async function* modelStream() {
+        if (system.includes("截图文字识别器")) {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({
+              sourceLanguage: "en",
+              sourceType: "sentence",
+              recognizedText: "The quick fox.",
+            }),
+          };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (system.includes("多语种翻译")) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ translationZh: "敏捷的狐狸。" }),
+          };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (system.includes("多语种阅读理解教练")) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({
+              explanation: "这句话是在描写一只动作很快的狐狸。",
+            }),
+          };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        throw new Error("initial capture must not preload word definitions");
+      })();
+    },
+  });
+  t.after(() => harness.close());
+
+  const resultPath = path.join(harness.dataDir, "result-pipeline-test-0001.json");
+  const observedPhases = new Set();
+  const phaseDeadline = Date.now() + 2_000;
+  let result = null;
+  while (Date.now() < phaseDeadline) {
+    result = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
+    if (result?.phase) observedPhases.add(result.phase);
+    if (observedPhases.has("ocr") && observedPhases.has("translation")) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(observedPhases, new Set(["ocr", "translation"]));
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    result = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
+    if (result?.structured?.explanation && result.partial !== true) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(result?.partial, false, JSON.stringify(result));
+  assert.equal(result.phase, "complete");
+  assert.equal(result.status, "complete");
+  assert.equal(result.structured.phase, "complete");
+  assert.equal(result.structured.status, "complete");
+  assert.equal(result.ocrProvider, "beta");
+  assert.equal(result.ocrModel, "vision-pro");
+  assert.equal(result.analysisProvider, "alpha");
+  assert.equal(result.analysisModel, "text-basic");
+  assert.equal(result.provider, "alpha");
+  assert.equal(result.model, "text-basic");
+  assert.equal(result.structured.recognizedText, "The quick fox.");
+  assert.equal(result.structured.translationZh, "敏捷的狐狸。");
+  assert.match(result.structured.explanation, /动作很快/);
+  assert.deepEqual(result.structured.words, []);
+  assert.equal(
+    result.lookupUrl,
+    "http://127.0.0.1:64173/dsh-screenshot-translator/word-lookup",
+  );
+  assert.equal(result.wordLookup.state, "deferred");
+  assert.equal(result.wordLookup.url, result.lookupUrl);
+  assert.equal(calls.length, 3, JSON.stringify(calls));
+  assert.equal(calls[0].system.includes("截图文字识别器"), true);
+  assert.equal(calls[0].provider, "beta");
+  assert.equal(calls[0].hasImage, true);
+  assert.equal(calls[1].hasImage, false);
+  assert.equal(calls[2].hasImage, false);
+  assert.deepEqual(
+    new Set(calls.slice(1).map((entry) => `${entry.provider}/${entry.model}`)),
+    new Set(["alpha/text-basic"]),
+  );
+  assert.equal(calls.some((entry) => entry.system.includes("words 数组最多包含 1 项")), false);
+});
+
+test("capture keeps a usable translation when the translation stream reaches max-tokens", async (t) => {
+  const fakeHelperScript = String.raw`
+param([string]$StateDir, [string]$Hotkey = 'Ctrl+Alt+Shift+F22')
+$png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+$capturePath = Join-Path $StateDir 'capture-truncated-test-0001.png'
+[IO.File]::WriteAllBytes($capturePath, $png)
+[Console]::Out.WriteLine((@{ type='ready'; hotkey='Ctrl+Alt+Shift+F22' } | ConvertTo-Json -Compress))
+Start-Sleep -Milliseconds 200
+[Console]::Out.WriteLine((@{ type='capture'; id='truncated-test-0001'; path=$capturePath; width=1; height=1 } | ConvertTo-Json -Compress))
 while ($true) {
   Start-Sleep -Milliseconds 100
   $control = Join-Path $StateDir 'helper-control.json'
@@ -749,79 +1694,60 @@ while ($true) {
     stream(request) {
       const system = String(request.system || "");
       return (async function* modelStream() {
-        if (system.includes("多语种翻译")) {
+        if (system.includes("截图文字识别器")) {
           yield {
             type: "text-delta",
             index: 0,
             text: JSON.stringify({
               sourceLanguage: "en",
               sourceType: "sentence",
-              recognizedText: "The quick fox.",
-              translationZh: "敏捷的狐狸。",
+              recognizedText: "A useful partial translation.",
             }),
           };
           yield { type: "finish", reason: { kind: "stop" } };
           return;
         }
-        if (system.includes("多语种词汇助手")) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
+        if (system.includes("多语种翻译")) {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: '{"translationZh":"这是一段可用的部分译文"',
+          };
+          yield { type: "finish", reason: { kind: "max-tokens" } };
+          return;
+        }
+        if (system.includes("多语种阅读理解教练")) {
           yield {
             type: "text-delta",
             index: 0,
             text: JSON.stringify({
-              words: [{
-                word: "quick",
-                dictionaryForm: "quick",
-                phonetic: "kwɪk",
-                partOfSpeech: "形容词",
-                meaningsZh: ["敏捷的"],
-                definitionEn: "moving fast",
-              }],
+              explanation: "这句原文说有一个有用的部分译文。",
             }),
           };
           yield { type: "finish", reason: { kind: "stop" } };
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, 1_200));
-        yield {
-          type: "text-delta",
-          index: 0,
-          text: JSON.stringify({
-            explanation: "这句话是在描写一只动作很快的狐狸。",
-            translationEn: "The fast fox.",
-          }),
-        };
-        yield { type: "finish", reason: { kind: "stop" } };
+        throw new Error("unexpected model stage");
       })();
     },
   });
   t.after(() => harness.close());
 
-  const resultPath = path.join(harness.dataDir, "result-latency-test-0001.json");
-  const deadline = Date.now() + 3_000;
-  let interim = null;
+  const resultPath = path.join(harness.dataDir, "result-truncated-test-0001.json");
+  const deadline = Date.now() + 4_000;
+  let result = null;
   while (Date.now() < deadline) {
-    interim = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
-    if (interim?.partial === true && interim.structured?.words?.length === 1) break;
+    result = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
+    if (result?.partial === false && result?.phase === "complete") break;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.equal(interim?.partial, true, JSON.stringify(interim));
-  assert.equal(interim.structured.words.length, 1);
-  assert.equal(interim.structured.words[0].word, "quick");
-  assert.equal(interim.structured.explanation, "");
-  assert.equal(interim.meaningWarning, undefined);
-
-  const finalDeadline = Date.now() + 5_000;
-  let finalResult = null;
-  while (Date.now() < finalDeadline) {
-    finalResult = await fs.readFile(resultPath, "utf8").then(JSON.parse).catch(() => null);
-    if (finalResult?.structured?.words?.length === 1 &&
-      finalResult?.structured?.explanation) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.match(finalResult.structured.explanation, /动作很快/);
-  assert.equal(finalResult.structured.words[0].word, "quick");
-  assert.equal(finalResult.warning, undefined);
+  assert.equal(result?.ok, true, JSON.stringify(result));
+  assert.equal(result.phase, "complete");
+  assert.equal(result.structured.translationZh, "这是一段可用的部分译文");
+  assert.equal(result.truncated, true);
+  assert.match(result.warning, /保留可用部分译文/);
+  assert.match(result.translationWarning, /保留可用部分译文/);
+  assert.match(result.structured.explanation, /部分译文/);
 });
 
 test("model stream joins text and rejects error, aborted, missing, and incomplete finishes", async () => {
@@ -972,6 +1898,37 @@ test("model stream joins text and rejects error, aborted, missing, and incomplet
   assert.equal(japaneseParsed.structured.translationEn, "");
   assert.match(japaneseParsed.structured.explanation, /不要闭眼/);
 
+  const recoveredTruncatedExplanation = internals.parseModelResult(
+    '{"translationEn":"","explanation":"力を失えば、私たちには価値がない。'
+      + "这里把力量看成价值的前提，语气冷静而沉重。"
+      + "“何の価値もない”表示完全没有价值。",
+  );
+  assert.equal(recoveredTruncatedExplanation.parsed, true);
+  assert.equal(recoveredTruncatedExplanation.recovered, true);
+  assert.equal(recoveredTruncatedExplanation.structured.translationEn, "");
+  assert.match(recoveredTruncatedExplanation.structured.explanation, /^力を失えば/);
+  assert.doesNotMatch(
+    recoveredTruncatedExplanation.structured.explanation,
+    /translationEn|"explanation"|^\s*\{/,
+  );
+
+  const recoveredUnescapedQuote = internals.parseModelResult(
+    '{"translationEn":"","explanation":"他说"你好"，随后停顿。',
+  );
+  assert.equal(recoveredUnescapedQuote.parsed, true);
+  assert.match(recoveredUnescapedQuote.structured.explanation, /他说"你好"/);
+  assert.doesNotMatch(recoveredUnescapedQuote.structured.explanation, /translationEn|explanation/);
+
+  const rejectedJsonOnlyExplanation = internals.cleanModelFieldText(
+    '{"translationEn":"","words":[]}',
+    "explanation",
+  );
+  assert.equal(rejectedJsonOnlyExplanation, "");
+  assert.equal(internals.extractLooseJsonStringField(
+    '{"explanation":"第一行\\n第二行',
+    "explanation",
+  ), "第一行\n第二行");
+
   const broadSource = Array.from({ length: 65 }, (_, index) => `term${index}`).join(" ");
   const broadWords = [
     { word: "term0", meaningsZh: ["词 0"] },
@@ -1001,36 +1958,46 @@ test("model stream joins text and rejects error, aborted, missing, and incomplet
   assert.equal(internals.normalizeSourceLanguage("", "The quick fox"), "en");
   assert.equal(internals.normalizeSourceLanguage("Japanese", ""), "ja");
   assert.equal(internals.sourceLanguageLabel("ja"), "日语");
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /OCR 阶段/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /纯译文阶段/);
-  assert.match(DEFAULT_PROMPT_DOCUMENT, /单词释义阶段/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /按需语境释义阶段/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /意思拆解阶段/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /可理解输入/);
-  assert.match(DEFAULT_PROMPT_DOCUMENT, /不要把主谓宾/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /不要使用“主谓宾/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /只包含译文本身/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /sourceLanguage/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /dictionaryForm/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /"explanation"/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /日语及其他语言必须返回空字符串/);
-  assert.match(DEFAULT_PROMPT_DOCUMENT, /一整段连贯/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /第一句必须用原文语言复述核心意思/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /中文说明通常只用两到三句/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /完整闭合 JSON 对象/);
   assert.doesNotMatch(DEFAULT_PROMPT_DOCUMENT, /"understanding"/);
   assert.doesNotMatch(DEFAULT_PROMPT_DOCUMENT, /"grammar"\s*:/);
   assert.doesNotMatch(DEFAULT_PROMPT_DOCUMENT, /"markdown"\s*:/);
   assert.equal(buildSystemPrompt(""), DEFAULT_PROMPT_DOCUMENT);
 
+  const ocrPrompt = buildSystemPrompt("", "ocr");
+  assert.match(ocrPrompt, /截图文字识别器/);
+  assert.match(ocrPrompt, /recognizedText/);
+  assert.doesNotMatch(ocrPrompt, /translationZh/);
   const translationPrompt = buildSystemPrompt("英文改写保持 B1 难度。", "translation");
   assert.match(translationPrompt, /你是一名严谨的多语种翻译/);
-  assert.match(translationPrompt, /sourceLanguage/);
   assert.match(translationPrompt, /translationZh.*只包含译文本身/s);
-  const wordsPrompt = buildSystemPrompt("", "words");
+  assert.doesNotMatch(translationPrompt, /recognizedText.*严格识别/s);
+  const wordsPrompt = buildSystemPrompt("", "word-lookup");
   assert.match(wordsPrompt, /多语种词汇助手/);
-  assert.match(wordsPrompt, /无空格语言也必须切分/);
+  assert.match(wordsPrompt, /words 数组最多包含 1 项/);
   assert.match(wordsPrompt, /原文中的表面形式/);
   assert.match(wordsPrompt, /dictionaryForm/);
+  assert.match(wordsPrompt, /即使本地词典没有对应词条/);
   const meaningPrompt = buildSystemPrompt("", "meaning");
   assert.match(meaningPrompt, /可理解输入/);
-  assert.match(meaningPrompt, /不要把主谓宾/);
+  assert.match(meaningPrompt, /不要使用“主谓宾/);
   assert.match(meaningPrompt, /日语及其他语言必须返回空字符串/);
-  assert.match(meaningPrompt, /不要分点、编号/);
+  assert.match(meaningPrompt, /目标语言给出一句明显更简单的复述/);
+  assert.match(meaningPrompt, /不分点、不编号/);
+  assert.match(meaningPrompt, /不输出 Markdown、代码块、字段名/);
   const customizedPrompt = buildSystemPrompt("先用一句白话概括，英文改写保持 B1 难度。", "meaning");
   assert.match(customizedPrompt, /用户自定义的回复风格要求/);
   assert.match(customizedPrompt, /B1 难度/);

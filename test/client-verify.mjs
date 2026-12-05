@@ -314,8 +314,13 @@ let dictionaries = [
 ];
 let settings = {
   hotkey: "Ctrl+Alt+D",
+  // Legacy aliases intentionally describe the analysis route in this fixture.
   provider: "provider-one",
-  model: "vision-one",
+  model: "text-one",
+  ocrProvider: "provider-one",
+  ocrModel: "vision-one",
+  analysisProvider: "provider-one",
+  analysisModel: "text-one",
   reasoningEffort: "",
   showBubble: true,
   hoverLookup: true,
@@ -375,6 +380,12 @@ const fetchStub = async (url, init = {}) => {
             {
               id: "text-one",
               name: "Text One",
+              image: false,
+              imageCapability: "unsupported",
+            },
+            {
+              id: "text-two",
+              name: "Text Two",
               image: false,
               imageCapability: "unsupported",
             },
@@ -605,7 +616,9 @@ try {
   for (const expected of [
     "截图翻译",
     "全局快捷键",
-    "识图模型",
+    "模型设置",
+    "截图文字识别（OCR）模型",
+    "翻译与讲解模型",
     "本地词典",
     "Test Dictionary",
     "提示词与回复风格",
@@ -626,32 +639,88 @@ try {
     );
   }
 
-  const modelSelect = host.querySelector('select[aria-label="识图模型"]');
-  assert.ok(modelSelect, "model select is missing");
-  const modelOptions = modelSelect.options;
-  assert.equal(modelOptions.length, 3);
-  assert.equal(modelOptions[0].value, JSON.stringify(["provider-one", "vision-one"]));
-  assert.match(modelOptions[0].textContent, /支持识图/);
-  assert.equal(modelOptions[1].value, JSON.stringify(["provider-one", "vision-two"]));
-  assert.equal(modelOptions[2].disabled, true);
+  const ocrModelSelect = host.querySelector(
+    'select[aria-label="截图文字识别（OCR）模型"]',
+  );
+  const analysisModelSelect = host.querySelector(
+    'select[aria-label="翻译与讲解模型"]',
+  );
+  assert.ok(ocrModelSelect, "OCR model select is missing");
+  assert.ok(analysisModelSelect, "analysis model select is missing");
 
-  modelSelect.value = JSON.stringify(["provider-one", "vision-two"]);
-  modelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  const ocrOptions = ocrModelSelect.options;
+  assert.equal(ocrOptions.length, 2, "OCR selector should contain only image-capable models");
+  assert.deepEqual(
+    ocrOptions.map((option) => option.value),
+    [
+      JSON.stringify(["provider-one", "vision-one"]),
+      JSON.stringify(["provider-one", "vision-two"]),
+    ],
+  );
+  assert.ok(ocrOptions.every((option) => /支持识图/.test(option.textContent)));
+  assert.equal(ocrOptions.some((option) => option.disabled), false);
+
+  const analysisOptions = analysisModelSelect.options;
+  assert.equal(analysisOptions.length, 4, "analysis selector should include text-only models");
+  const textOnlyOption = analysisOptions.find(
+    (option) => option.value === JSON.stringify(["provider-one", "text-two"]),
+  );
+  assert.ok(textOnlyOption, "text-only analysis model is missing");
+  assert.equal(textOnlyOption.disabled, false, "text-only analysis model must be selectable");
+  assert.match(textOnlyOption.textContent, /纯文本/);
+  assert.match(host.textContent, /当前：Vision One · provider-one \/ vision-one/);
+  assert.match(host.textContent, /当前：Text One · provider-one \/ text-one/);
+
+  ocrModelSelect.value = JSON.stringify(["provider-one", "vision-two"]);
+  ocrModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
   await settle();
   assert.ok(
     calls.some((call) => {
       if (call.method !== "POST" || call.pathname !== `${API_BASE}/settings`) return false;
       const body = JSON.parse(call.body);
-      return body.provider === "provider-one" && body.model === "vision-two";
+      return (
+        body.ocrProvider === "provider-one" &&
+        body.ocrModel === "vision-two" &&
+        body.analysisProvider === "provider-one" &&
+        body.analysisModel === "text-one" &&
+        body.provider === "provider-one" &&
+        body.model === "text-one"
+      );
     }),
-    "changing the model did not persist immediately",
+    "changing OCR did not persist both model routes with analysis aliases",
   );
-  const restoredVision = modelSelect.options.find(
+  const restoredVision = ocrModelSelect.options.find(
     (option) => option.value === JSON.stringify(["provider-one", "vision-one"]),
   );
   assert.ok(restoredVision);
-  modelSelect.value = restoredVision.value;
-  modelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  ocrModelSelect.value = restoredVision.value;
+  ocrModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  await settle();
+
+  analysisModelSelect.value = JSON.stringify(["provider-one", "text-two"]);
+  analysisModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  await settle();
+  assert.ok(
+    calls.some((call) => {
+      if (call.method !== "POST" || call.pathname !== `${API_BASE}/settings`) return false;
+      const body = JSON.parse(call.body);
+      return (
+        body.ocrProvider === "provider-one" &&
+        body.ocrModel === "vision-one" &&
+        body.analysisProvider === "provider-one" &&
+        body.analysisModel === "text-two" &&
+        body.provider === "provider-one" &&
+        body.model === "text-two"
+      );
+    }),
+    "changing analysis did not persist independently or preserve OCR",
+  );
+  const restoredAnalysis = analysisModelSelect.options.find(
+    (option) => option.value === JSON.stringify(["provider-one", "text-one"]),
+  );
+  assert.ok(restoredAnalysis);
+  analysisModelSelect.value = restoredAnalysis.value;
+  analysisModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
   await settle();
 
   const buttonByText = (text, root = host) => {
@@ -788,10 +857,14 @@ try {
   assert.ok(finalSettingsCall, "settings save route was not called");
   const payload = JSON.parse(finalSettingsCall.body);
   assert.deepEqual(payload, {
-    hotkey: "Ctrl+Alt+K",
+    ocrProvider: "provider-one",
+    ocrModel: "vision-one",
+    analysisProvider: "provider-one",
+    analysisModel: "text-one",
     provider: "provider-one",
-    model: "vision-one",
+    model: "text-one",
     reasoningEffort: "",
+    hotkey: "Ctrl+Alt+K",
     showBubble: false,
     hoverLookup: false,
     selectionLookup: false,

@@ -1898,6 +1898,37 @@ test("model stream joins text and rejects error, aborted, missing, and incomplet
   assert.equal(japaneseParsed.structured.translationEn, "");
   assert.match(japaneseParsed.structured.explanation, /不要闭眼/);
 
+  const recoveredTruncatedExplanation = internals.parseModelResult(
+    '{"translationEn":"","explanation":"力を失えば、私たちには価値がない。'
+      + "这里把力量看成价值的前提，语气冷静而沉重。"
+      + "“何の価値もない”表示完全没有价值。",
+  );
+  assert.equal(recoveredTruncatedExplanation.parsed, true);
+  assert.equal(recoveredTruncatedExplanation.recovered, true);
+  assert.equal(recoveredTruncatedExplanation.structured.translationEn, "");
+  assert.match(recoveredTruncatedExplanation.structured.explanation, /^力を失えば/);
+  assert.doesNotMatch(
+    recoveredTruncatedExplanation.structured.explanation,
+    /translationEn|"explanation"|^\s*\{/,
+  );
+
+  const recoveredUnescapedQuote = internals.parseModelResult(
+    '{"translationEn":"","explanation":"他说"你好"，随后停顿。',
+  );
+  assert.equal(recoveredUnescapedQuote.parsed, true);
+  assert.match(recoveredUnescapedQuote.structured.explanation, /他说"你好"/);
+  assert.doesNotMatch(recoveredUnescapedQuote.structured.explanation, /translationEn|explanation/);
+
+  const rejectedJsonOnlyExplanation = internals.cleanModelFieldText(
+    '{"translationEn":"","words":[]}',
+    "explanation",
+  );
+  assert.equal(rejectedJsonOnlyExplanation, "");
+  assert.equal(internals.extractLooseJsonStringField(
+    '{"explanation":"第一行\\n第二行',
+    "explanation",
+  ), "第一行\n第二行");
+
   const broadSource = Array.from({ length: 65 }, (_, index) => `term${index}`).join(" ");
   const broadWords = [
     { word: "term0", meaningsZh: ["词 0"] },
@@ -1932,13 +1963,15 @@ test("model stream joins text and rejects error, aborted, missing, and incomplet
   assert.match(DEFAULT_PROMPT_DOCUMENT, /按需语境释义阶段/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /意思拆解阶段/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /可理解输入/);
-  assert.match(DEFAULT_PROMPT_DOCUMENT, /不要把主谓宾/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /不要使用“主谓宾/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /只包含译文本身/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /sourceLanguage/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /dictionaryForm/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /"explanation"/);
   assert.match(DEFAULT_PROMPT_DOCUMENT, /日语及其他语言必须返回空字符串/);
-  assert.match(DEFAULT_PROMPT_DOCUMENT, /一整段连贯/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /第一句必须用原文语言复述核心意思/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /中文说明通常只用两到三句/);
+  assert.match(DEFAULT_PROMPT_DOCUMENT, /完整闭合 JSON 对象/);
   assert.doesNotMatch(DEFAULT_PROMPT_DOCUMENT, /"understanding"/);
   assert.doesNotMatch(DEFAULT_PROMPT_DOCUMENT, /"grammar"\s*:/);
   assert.doesNotMatch(DEFAULT_PROMPT_DOCUMENT, /"markdown"\s*:/);
@@ -1960,9 +1993,11 @@ test("model stream joins text and rejects error, aborted, missing, and incomplet
   assert.match(wordsPrompt, /即使本地词典没有对应词条/);
   const meaningPrompt = buildSystemPrompt("", "meaning");
   assert.match(meaningPrompt, /可理解输入/);
-  assert.match(meaningPrompt, /不要把主谓宾/);
+  assert.match(meaningPrompt, /不要使用“主谓宾/);
   assert.match(meaningPrompt, /日语及其他语言必须返回空字符串/);
-  assert.match(meaningPrompt, /不要分点、编号/);
+  assert.match(meaningPrompt, /目标语言给出一句明显更简单的复述/);
+  assert.match(meaningPrompt, /不分点、不编号/);
+  assert.match(meaningPrompt, /不输出 Markdown、代码块、字段名/);
   const customizedPrompt = buildSystemPrompt("先用一句白话概括，英文改写保持 B1 难度。", "meaning");
   assert.match(customizedPrompt, /用户自定义的回复风格要求/);
   assert.match(customizedPrompt, /B1 难度/);

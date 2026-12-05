@@ -99,7 +99,7 @@ A structured success result has this shape:
     "wordLookup": {"state": "deferred", "url": "http://127.0.0.1:PORT/dsh-screenshot-translator/word-lookup"},
     "translationZh": "Faithful, natural Chinese translation",
     "translationEn": "Simpler English rewrite; empty for Japanese and other non-English sources",
-    "explanation": "One coherent Chinese paragraph covering meaning, context, tone, reference, usage, and likely misunderstandings",
+    "explanation": "For non-English sources, one simpler source-language sentence followed by two or three plain Chinese sentences about meaning, tone, context, and one useful expression",
     "words": [
       {
         "word": "jumps",
@@ -164,13 +164,18 @@ An error result remains:
 When structured content exists, the helper uses one unified result window. A
 selectable original-text box stays pinned at the top. The lower area uses three
 tabs that share one large content area: **译文**, **单词释义**, and **意思拆解**.
-The meaning tab renders one coherent Chinese explanation. Japanese and other
-non-English sources suppress `translationEn` and never show an English rewrite.
-Only English sources may show the optional comprehensible-English paragraph. A
-streamed partial result can show the translation first while the other tabs are
-still being generated. If no meaningful structured content exists, the helper
-shows `structured.markdown`, then root `markdown`, then root `text` in the
-translation tab. All source text is escaped before plain-text or RTF rendering.
+The meaning tab renders one coherent explanation following comprehensible-input
+priorities. Japanese and other non-English sources suppress `translationEn`, begin
+with a shorter and easier sentence in the source language, then use two or three
+plain Chinese sentences for the current meaning, tone, context, and one useful
+expression. Only English sources may show the optional comprehensible-English
+paragraph. Truncated meaning JSON is recovered by extracting the `explanation`
+field, and a JSON-only payload without recoverable prose is never rendered as
+visible source code. A streamed partial result can show the translation first
+while the other tabs are still being generated. If no meaningful structured
+content exists, the helper shows `structured.markdown`, then root `markdown`, then
+root `text` in the translation tab. All source text is escaped before plain-text
+or RTF rendering.
 
 The copy button uses the complete Markdown report when present and otherwise
 builds a plain-text report from all structured sections. Escape closes the unified
@@ -324,7 +329,8 @@ result, and verifies through the actual child-window text that:
 - `rerunError` and terminal `phase` values replace partial loading copy with a
   visible failed, timed-out, or cancelled status;
 - closing the result emits `result-window-closed` with the capture id;
-- `structured.explanation` reaches the meaning tab as one coherent paragraph;
+- `structured.explanation` reaches the meaning tab as one coherent paragraph,
+  without JSON wrappers or model field names;
 - an English result may show comprehensible English, while a Japanese result keeps
   the meaning tab Chinese-only even if `translationEn` is present in the JSON;
 - a completed result with deferred lookup leaves the lightweight prompt instead of

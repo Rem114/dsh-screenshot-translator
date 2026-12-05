@@ -21,6 +21,7 @@ A standalone DeepSeekRuntime plugin for translating text from any Windows screen
 - Japanese dictionary-form lookup and script-based language fallback.
 - Japanese word-span hit testing that prefers complete inflections such as `使わず → 使う` and corrects double-click selection to the matched dictionary span.
 - Initial captures produce translation and the meaning breakdown without preloading word definitions. Hovering or selecting a word starts local and model lookups in parallel. Dictionary results appear immediately while the context meaning shows an animated ellipsis, then the model meaning replaces the placeholder. Dictionary content remains visible if the model lookup fails.
+- The meaning breakdown follows a comprehensible-input structure. Non-English source text begins with one shorter, easier sentence in the source language, followed by two or three plain Chinese sentences explaining the current meaning, tone, context, and one useful expression. Truncated or malformed model JSON is recovered by extracting only the explanation text, so field names and code wrappers are not shown.
 - A speech button that uses an installed offline Windows voice and prefers the dictionary reading for the current word.
 - Recent translations open in a compact right-side drawer with the list and full result scrolling inside it.
 - Model changes in settings save immediately for the next capture.

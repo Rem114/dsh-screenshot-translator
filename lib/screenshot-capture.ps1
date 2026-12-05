@@ -1545,6 +1545,55 @@ function ConvertTo-GrammarCardText {
     return (($lines -join [Environment]::NewLine).Trim())
 }
 
+function ConvertTo-ResultExplanationText {
+    param($Value)
+
+    $text = Limit-DisplayText -Value $Value
+    $trimmed = $text.Trim()
+    if ($trimmed.StartsWith('```')) {
+        $trimmed = $trimmed -replace '^```(?:json)?\s*', ''
+        $trimmed = $trimmed -replace '\s*```\s*$', ''
+    }
+    $looksLikeModelEnvelope = (
+        $trimmed.StartsWith('{') -and
+        $trimmed -match '"(?:sourceLanguage|sourceType|recognizedText|translationZh|translationEn|explanation|words|grammar|collocations|pitfalls|markdown)"\s*:'
+    )
+    if (-not $looksLikeModelEnvelope) {
+        return $trimmed
+    }
+
+    try {
+        $parsed = $trimmed | ConvertFrom-Json
+        $parsedExplanation = Get-ObjectProperty `
+            -InputObject $parsed `
+            -Name 'explanation'
+        $cleanParsedExplanation = Limit-DisplayText -Value $parsedExplanation
+        if (-not [string]::IsNullOrWhiteSpace($cleanParsedExplanation)) {
+            return $cleanParsedExplanation
+        }
+    } catch {
+        # Continue with the tolerant string-field extraction below.
+    }
+
+    $marker = [regex]::Match($trimmed, '"explanation"\s*:\s*"')
+    if (-not $marker.Success) {
+        return ''
+    }
+    $rawValue = $trimmed.Substring($marker.Index + $marker.Length)
+    $closingMatch = [regex]::Match($rawValue, '"\s*(?:}\s*)?(?:```\s*)?$')
+    if ($closingMatch.Success) {
+        $rawValue = $rawValue.Substring(0, $closingMatch.Index)
+    } else {
+        $rawValue = $rawValue -replace '}\s*$', ''
+    }
+    try {
+        $rawValue = [regex]::Unescape($rawValue)
+    } catch {
+        $rawValue = $rawValue.Replace('\"', '"').Replace('\n', [Environment]::NewLine)
+    }
+    return Limit-DisplayText -Value $rawValue
+}
+
 function ConvertTo-ResultReportText {
     param(
         [string]$RecognizedText,
@@ -1594,7 +1643,8 @@ function Get-ResultViewContent {
     $translationZh = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'translationZh')
     $translationEn = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'translationEn')
     if ($sourceLanguage -ne 'en') { $translationEn = '' }
-    $explanation = Limit-DisplayText -Value (Get-ObjectProperty -InputObject $structured -Name 'explanation')
+    $explanation = ConvertTo-ResultExplanationText `
+        -Value (Get-ObjectProperty -InputObject $structured -Name 'explanation')
     $words = @(Get-ResultArrayProperty -InputObject $structured -Name 'words')
     $lookupWords = @(Get-ResultArrayProperty -InputObject $structured -Name 'lookupWords')
     $lookupSegments = @(

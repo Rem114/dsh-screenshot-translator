@@ -30,6 +30,7 @@ $requiredFunctions = @(
     'Get-ObjectProperty',
     'ConvertTo-SafeDisplayText',
     'Limit-DisplayText',
+    'ConvertTo-ResultExplanationText',
     'ConvertTo-SafeSingleLineText',
     'ConvertTo-ResultModelOptions',
     'Test-WindowsDarkApps',
@@ -61,6 +62,25 @@ function Assert-Equal {
     if (-not [object]::Equals($Actual, $Expected)) {
         throw "$Label expected '$Expected', got '$Actual'."
     }
+}
+
+$truncatedExplanation = ConvertTo-ResultExplanationText -Value (
+    '{"translationEn":"","explanation":"力を失えば、私たちには価値がない。' +
+    '这里把力量看成价值的前提。'
+)
+Assert-Equal `
+    $truncatedExplanation `
+    '力を失えば、私たちには価値がない。这里把力量看成价值的前提。' `
+    'truncated explanation recovery'
+$jsonOnlyExplanation = ConvertTo-ResultExplanationText -Value (
+    '{"translationEn":"","words":[]}'
+)
+Assert-Equal $jsonOnlyExplanation '' 'JSON-only explanation suppression'
+$escapedExplanation = ConvertTo-ResultExplanationText -Value (
+    '{"translationEn":"","explanation":"第一行\n第二行"}'
+)
+if ($escapedExplanation -notmatch '^第一行\r?\n第二行$') {
+    throw "escaped explanation recovery failed: $escapedExplanation"
 }
 
 $startLookupDefinition = $ast.Find({

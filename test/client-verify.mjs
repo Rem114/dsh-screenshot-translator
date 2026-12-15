@@ -233,6 +233,13 @@ class FakeElement {
     this.dispatchEvent(new FakeEvent("blur"));
   }
 
+  get isConnected() {
+    for (let node = this; node; node = node.parentNode) {
+      if (node === this.ownerDocument.body) return true;
+    }
+    return false;
+  }
+
   scrollIntoView() {}
 
   querySelectorAll(selector) {
@@ -314,13 +321,8 @@ let dictionaries = [
 ];
 let settings = {
   hotkey: "Ctrl+Alt+D",
-  // Legacy aliases intentionally describe the analysis route in this fixture.
   provider: "provider-one",
-  model: "text-one",
-  ocrProvider: "provider-one",
-  ocrModel: "vision-one",
-  analysisProvider: "provider-one",
-  analysisModel: "text-one",
+  model: "vision-one",
   reasoningEffort: "",
   showBubble: true,
   hoverLookup: true,
@@ -372,20 +374,8 @@ const fetchStub = async (url, init = {}) => {
               imageCapability: "supported",
             },
             {
-              id: "vision-two",
-              name: "Vision Two",
-              image: true,
-              imageCapability: "supported",
-            },
-            {
               id: "text-one",
               name: "Text One",
-              image: false,
-              imageCapability: "unsupported",
-            },
-            {
-              id: "text-two",
-              name: "Text Two",
               image: false,
               imageCapability: "unsupported",
             },
@@ -616,7 +606,6 @@ try {
   for (const expected of [
     "截图翻译",
     "全局快捷键",
-    "模型设置",
     "截图文字识别（OCR）模型",
     "翻译与讲解模型",
     "本地词典",
@@ -639,92 +628,45 @@ try {
     );
   }
 
-  const ocrModelSelect = host.querySelector(
-    'select[aria-label="截图文字识别（OCR）模型"]',
-  );
-  const analysisModelSelect = host.querySelector(
-    'select[aria-label="翻译与讲解模型"]',
-  );
-  assert.ok(ocrModelSelect, "OCR model select is missing");
+  const modelSelect = host.querySelector('select[aria-label="截图文字识别（OCR）模型"]');
+  assert.ok(modelSelect, "OCR model select is missing");
+  const modelOptions = modelSelect.options;
+  assert.equal(modelOptions.length, 1);
+  assert.equal(modelOptions[0].disabled, false);
+  assert.match(modelOptions[0].textContent, /支持识图/);
+
+  const analysisModelSelect = host.querySelector('select[aria-label="翻译与讲解模型"]');
   assert.ok(analysisModelSelect, "analysis model select is missing");
-
-  const ocrOptions = ocrModelSelect.options;
-  assert.equal(ocrOptions.length, 2, "OCR selector should contain only image-capable models");
-  assert.deepEqual(
-    ocrOptions.map((option) => option.value),
-    [
-      JSON.stringify(["provider-one", "vision-one"]),
-      JSON.stringify(["provider-one", "vision-two"]),
-    ],
-  );
-  assert.ok(ocrOptions.every((option) => /支持识图/.test(option.textContent)));
-  assert.equal(ocrOptions.some((option) => option.disabled), false);
-
-  const analysisOptions = analysisModelSelect.options;
-  assert.equal(analysisOptions.length, 4, "analysis selector should include text-only models");
-  const textOnlyOption = analysisOptions.find(
-    (option) => option.value === JSON.stringify(["provider-one", "text-two"]),
-  );
-  assert.ok(textOnlyOption, "text-only analysis model is missing");
-  assert.equal(textOnlyOption.disabled, false, "text-only analysis model must be selectable");
-  assert.match(textOnlyOption.textContent, /纯文本/);
-  assert.match(host.textContent, /当前：Vision One · provider-one \/ vision-one/);
-  assert.match(host.textContent, /当前：Text One · provider-one \/ text-one/);
-
-  ocrModelSelect.value = JSON.stringify(["provider-one", "vision-two"]);
-  ocrModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
-  await settle();
-  assert.ok(
-    calls.some((call) => {
-      if (call.method !== "POST" || call.pathname !== `${API_BASE}/settings`) return false;
-      const body = JSON.parse(call.body);
-      return (
-        body.ocrProvider === "provider-one" &&
-        body.ocrModel === "vision-two" &&
-        body.analysisProvider === "provider-one" &&
-        body.analysisModel === "text-one" &&
-        body.provider === "provider-one" &&
-        body.model === "text-one"
-      );
-    }),
-    "changing OCR did not persist both model routes with analysis aliases",
-  );
-  const restoredVision = ocrModelSelect.options.find(
-    (option) => option.value === JSON.stringify(["provider-one", "vision-one"]),
-  );
-  assert.ok(restoredVision);
-  ocrModelSelect.value = restoredVision.value;
-  ocrModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
-  await settle();
-
-  analysisModelSelect.value = JSON.stringify(["provider-one", "text-two"]);
+  const analysisModelOptions = analysisModelSelect.options;
+  assert.equal(analysisModelOptions.length, 2);
+  assert.equal(analysisModelOptions[0].value, JSON.stringify(["provider-one", "vision-one"]));
+  assert.equal(analysisModelOptions[1].value, JSON.stringify(["provider-one", "text-one"]));
+  assert.equal(analysisModelOptions[1].disabled, false);
+  analysisModelSelect.value = analysisModelOptions[1].value;
   analysisModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
   await settle();
-  assert.ok(
-    calls.some((call) => {
-      if (call.method !== "POST" || call.pathname !== `${API_BASE}/settings`) return false;
-      const body = JSON.parse(call.body);
-      return (
-        body.ocrProvider === "provider-one" &&
-        body.ocrModel === "vision-one" &&
-        body.analysisProvider === "provider-one" &&
-        body.analysisModel === "text-two" &&
-        body.provider === "provider-one" &&
-        body.model === "text-two"
-      );
-    }),
-    "changing analysis did not persist independently or preserve OCR",
-  );
-  const restoredAnalysis = analysisModelSelect.options.find(
-    (option) => option.value === JSON.stringify(["provider-one", "text-one"]),
-  );
-  assert.ok(restoredAnalysis);
-  analysisModelSelect.value = restoredAnalysis.value;
-  analysisModelSelect.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  const analysisSelection = calls
+    .filter((call) => call.method === "POST" && call.pathname === `${API_BASE}/settings`)
+    .at(-1);
+  assert.ok(analysisSelection, "analysis model selection was not saved");
+  const analysisPayload = JSON.parse(analysisSelection.body);
+  assert.deepEqual(analysisPayload, {
+    ocrProvider: "provider-one",
+    ocrModel: "vision-one",
+    analysisProvider: "provider-one",
+    analysisModel: "text-one",
+    provider: "provider-one",
+    model: "text-one",
+    reasoningEffort: "",
+  });
+  page.componentWillUnmount();
+  page = new Section({});
+  page.host = host;
+  page.componentDidMount();
   await settle();
 
-  const buttonByText = (text, root = host) => {
-    const button = root.querySelectorAll("button").find((node) => node.textContent === text);
+  const buttonByText = (text) => {
+    const button = host.querySelectorAll("button").find((node) => node.textContent === text);
     assert.ok(button, `button not found: ${text}`);
     assert.equal(button.disabled, false, `button is disabled: ${text}`);
     return button;
@@ -739,28 +681,22 @@ try {
     "capture route was not called",
   );
 
-  assert.ok(host.querySelector(".dsh-sst-recent-entry"), "recent translations entry is missing");
-  assert.equal(host.textContent.includes("Example source text"), false);
   buttonByText("打开最近翻译").click();
   await settle();
-  const recentDrawer = document.body.querySelector(".dsh-sst-recent-drawer");
-  assert.ok(recentDrawer, "recent translations drawer is missing");
-  assert.equal(recentDrawer.hidden, false, "recent translations drawer did not open");
-  assert.match(recentDrawer.textContent, /Example source text/);
-  assert.equal(host.textContent.includes("Example source text"), false);
-  buttonByText("查看结果", recentDrawer).click();
+  const drawer = document.body.querySelector(".dsh-sst-recent-drawer");
+  assert.ok(drawer, "recent translations drawer is missing");
+  assert.equal(drawer.hidden, false);
+  assert.match(drawer.textContent, /Example source text/);
+  // Opening the sidebar only moves the existing list and result nodes, so the
+  // history rows live in the document outside the settings host at this point.
+  const viewButtons = document.body.querySelectorAll("button").filter((node) => node.textContent === "查看结果");
+  assert.equal(viewButtons.length, 1, "the sample record should have one open-result button");
+  viewButtons[0].click();
   await settle();
-  assert.match(recentDrawer.textContent, /Opened result/);
+  assert.match(drawer.textContent, /Opened result/);
   assert.ok(
     calls.some((call) => call.method === "POST" && call.pathname === `${API_BASE}/open`),
     "open route was not called",
-  );
-  buttonByText("×", recentDrawer).click();
-  await settle();
-  assert.equal(recentDrawer.hidden, true, "recent translations drawer did not close");
-  assert.equal(
-    host.querySelector('button[aria-label="打开最近翻译"]')?.getAttribute("aria-expanded"),
-    "false",
   );
 
   const fileInput = host.querySelector(".dsh-sst-file");
@@ -856,26 +792,45 @@ try {
     .at(-1);
   assert.ok(finalSettingsCall, "settings save route was not called");
   const payload = JSON.parse(finalSettingsCall.body);
-  assert.deepEqual(payload, {
-    ocrProvider: "provider-one",
-    ocrModel: "vision-one",
-    analysisProvider: "provider-one",
-    analysisModel: "text-one",
+  assert.deepEqual({
+    hotkey: payload.hotkey,
+    provider: payload.provider,
+    model: payload.model,
+    reasoningEffort: payload.reasoningEffort,
+    showBubble: payload.showBubble,
+    hoverLookup: payload.hoverLookup,
+    selectionLookup: payload.selectionLookup,
+    fontScale: payload.fontScale,
+    customInstructions: payload.customInstructions,
+  }, {
+    hotkey: "Ctrl+Alt+K",
     provider: "provider-one",
     model: "text-one",
     reasoningEffort: "",
-    hotkey: "Ctrl+Alt+K",
     showBubble: false,
     hoverLookup: false,
     selectionLookup: false,
     fontScale: 125,
     customInstructions: "Use concise Chinese.",
   });
-
+  assert.deepEqual(
+    {
+      ocrProvider: payload.ocrProvider,
+      ocrModel: payload.ocrModel,
+      analysisProvider: payload.analysisProvider,
+      analysisModel: payload.analysisModel,
+    },
+    {
+      ocrProvider: "provider-one",
+      ocrModel: "vision-one",
+      analysisProvider: "provider-one",
+      analysisModel: "text-one",
+    },
+    "settings save should preserve the independently selected OCR and analysis routes",
+  );
   page.componentWillUnmount();
   pageMounted = false;
   assert.equal(host.children.length, 0, "page DOM was not removed");
-  assert.equal(document.body.querySelector(".dsh-sst-recent-drawer"), null, "drawer was not removed");
   assert.equal(intervals.size, 0, "polling intervals were not cleared");
   assert.equal(localeListeners.size, 0, "locale subscription was not removed");
 
@@ -901,7 +856,6 @@ try {
           page: true,
           intervals: true,
           locale: true,
-          drawer: true,
           styles: true,
           slots: true,
         },

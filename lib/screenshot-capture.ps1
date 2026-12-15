@@ -54,6 +54,15 @@ $script:ConfigPath = Join-Path $script:StateDir 'helper-config.json'
 $script:ControlPath = Join-Path $script:StateDir 'helper-control.json'
 $script:CaptureRequestPath = Join-Path $script:StateDir 'capture-request.json'
 $script:ResultWindowStatePath = Join-Path $script:StateDir 'result-window-state.json'
+$script:ClipboardPending = @{}
+$script:LookupUri = $null
+$script:LookupSecret = [string]$env:DSH_TRANSLATOR_IPC_KEY
+$lookupPort = 0
+if ($script:LookupSecret -cmatch '^[a-f0-9]{64}$' -and [int]::TryParse($env:DSH_TRANSLATOR_IPC_PORT, [ref]$lookupPort) -and $lookupPort -ge 1 -and $lookupPort -le 65535) {
+    $script:LookupUri = [uri]('http://127.0.0.1:{0}/word-lookup' -f $lookupPort)
+}
+$env:DSH_TRANSLATOR_IPC_KEY = $null
+$env:DSH_TRANSLATOR_IPC_PORT = $null
 
 $script:ShuttingDown = $false
 $script:ExitEmitted = $false
@@ -534,6 +543,9 @@ function Apply-ResultInteractionSettings {
         if ($null -ne $ResultState.SelectionToggle) {
             $ResultState.SelectionToggle.Checked = [bool]$ResultState.SelectionLookupEnabled
         }
+        if ($null -ne $ResultState.ClipboardToggle) {
+            $ResultState.ClipboardToggle.Checked = [bool]$ResultState.ClipboardLookupEnabled
+        }
         if ($null -ne $ResultState.FontScaleLabel) {
             $ResultState.FontScaleLabel.Text = '{0}%' -f [int]$ResultState.FontScale
         }
@@ -662,9 +674,16 @@ function Resize-ResultChromeForScale {
         )
         $ResultState.Footer.Height = $footerHeight
         $ResultState.Status.AutoEllipsis = $false
-        $ResultState.Status.Bounds = [System.Drawing.Rectangle]::new(
-            $footerTextLeft, $statusTop, $statusWidth, $statusHeight
+        $selectorHeight = [Math]::Max(28, [Math]::Max(
+            [int]$ResultState.OcrModel.Font.Height + 8,
+            [int]$ResultState.AnalysisModel.Font.Height + 8
+        ))
+        $modelHeight = [Math]::Max($modelHeight, $selectorHeight)
+        $footerHeight = [Math]::Max(
+            $footerHeight,
+            [Math]::Max($statusTop + $statusHeight + 1 + $modelHeight + 7, $copyHeight + 12)
         )
+        $ResultState.Footer.Height = $footerHeight
         $selectorGap = 6
         $ocrWidth = [Math]::Max(88, [int](($statusWidth - $selectorGap) / 2))
         $analysisWidth = [Math]::Max(88, $statusWidth - $selectorGap - $ocrWidth)
@@ -951,9 +970,10 @@ function Test-DictionarySectionLine {
     return $Text -match '^(?:Synonyms?|Word Origin|Verb Forms?|Phrasal Verbs?|Idioms?|Collocations?|Grammar|Usage|More Like This|Word Family|Language Bank|Extra Examples|Which Word|Thesaurus|Patterns|Homophones?)\b'
 }
 
-# Mirrors Yomitan's display structure within the RTF control: a 2em headword,
-# 0.75em reading, compact tag row, ordered senses, indented examples, and quiet
-# model context. OALD-specific Chinese emphasis follows its bundled styles.css.
+# Mirrors Yomitan's reading hierarchy and compact gloss layout within RTF:
+# prominent headword, quiet phonetic/reading and tags, numbered senses,
+# nested examples, and subdued model context. The source can omit senses,
+# mix scripts or contain plain text; keep those shapes readable too.
 function ConvertTo-WordCardRtf {
     param(
         [object[]]$Entries,
@@ -970,7 +990,7 @@ function ConvertTo-WordCardRtf {
 
     $builder = New-Object System.Text.StringBuilder
     [void]$builder.Append('{\rtf1\ansi\ansicpg65001\deff0')
-    [void]$builder.Append('{\fonttbl{\f0 Segoe UI;}{\f1 Segoe UI Semibold;}{\f2 Yu Gothic UI;}{\f3 Microsoft YaHei UI;}}')
+    [void]$builder.Append('{\fonttbl{\f0 Microsoft YaHei UI;}{\f1 Segoe UI Semibold;}{\f2 Yu Gothic UI;}{\f3 Arial;}{\f4 Cambria;}}')
     $colorEntries = @(
         $Palette.Text,
         $Palette.TextMuted,
@@ -986,14 +1006,18 @@ function ConvertTo-WordCardRtf {
         $Palette.DictionarySourceText,
         $Palette.DictionaryExample,
         $Palette.DictionaryChinese,
-        $Palette.DictionarySection,
+        $Palette.Text,
         $Palette.PrimarySoft,
         $Palette.SurfaceMuted,
         $Palette.Success,
         $Palette.Warning,
         $Palette.DictionaryPattern,
         $Palette.DictionaryJapaneseExample,
-        $Palette.DictionaryJapaneseTranslation
+        $Palette.DictionaryJapaneseTranslation,
+        $Palette.Surface,
+        $Palette.DictionaryReading,
+        $Palette.Header,
+        $Palette.PrimaryHover
     )
     $colorTokens = @($colorEntries | ForEach-Object { ConvertTo-RtfColorDirective -Color $_ })
     [void]$builder.Append('{\colortbl ;' + ($colorTokens -join ';') + ';}')
@@ -1012,9 +1036,11 @@ function ConvertTo-WordCardRtf {
             $scalar = ConvertTo-SafeSingleLineText -Value $entry -MaximumLength 600
             if ([string]::IsNullOrWhiteSpace($scalar)) { continue }
             if ($entryIndex -gt 0) { [void]$builder.Append('\par\par') }
+            $headwordFont = if ($SourceLanguage -eq 'ja') { '\f2' } else { '\f1' }
             [void]$builder.Append(
-                ('\pard\sb80\sa60\f1\fs{0}\cf3\b ' -f
-                    (Get-ScaledRtfHalfPoints 24 $Scale)) +
+                ('\pard\ri1500\sb30\sa110{0}\fs{1}\cf1\b ' -f
+                    $headwordFont,
+                    (Get-ScaledRtfHalfPoints 34 $Scale)) +
                 (ConvertTo-RtfEscapedText -Text $scalar) + '\b0\par'
             )
             $entryIndex++
@@ -1022,6 +1048,11 @@ function ConvertTo-WordCardRtf {
         }
 
         $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'Word') -MaximumLength 300
+
+        $isJapanese = $SourceLanguage -eq 'ja' -or (
+            [string]::IsNullOrWhiteSpace($SourceLanguage) -and
+            (Test-DictionaryCjkText -Text ($word + (Get-ObjectProperty $entry 'DictionaryReading') + (Get-ObjectProperty $entry 'Phonetic')))
+        )
         if ([string]::IsNullOrWhiteSpace($word)) {
             $word = ConvertTo-SafeSingleLineText -Value (Get-ObjectProperty $entry 'word') -MaximumLength 300
         }
@@ -1072,46 +1103,42 @@ function ConvertTo-WordCardRtf {
             [void]$builder.Append('\pard\sb180\sa120\brdrb\brdrs\brdrw4\brdrcf5\par')
         }
 
-        $headword = if (-not [string]::IsNullOrWhiteSpace($dictionaryHeadword)) {
-            $dictionaryHeadword
-        } else {
-            $word
-        }
-        $headwordFont = if ($SourceLanguage -eq 'ja') { '\f2' } else { '\f1' }
-        $headwordColor = if ([string]::IsNullOrWhiteSpace($dictionarySource)) { '\cf1' } else { '\cf7' }
+        $headword = $dictionaryHeadword
         if ([string]::IsNullOrWhiteSpace($headword)) { $headword = $word }
+        $headwordFont = if ($isJapanese) { '\f2' } else { '\f1' }
         [void]$builder.Append(
-            ('\pard\ri1600\sb30\sa30{0}\fs{1}{2}\b ' -f
+            ('\pard\ri1500\sb0\sa25{0}\fs{1}\cf1\b ' -f
                 $headwordFont,
-                (Get-ScaledRtfHalfPoints 30 $Scale),
-                $headwordColor) +
-            (ConvertTo-RtfEscapedText -Text $headword)
+                (Get-ScaledRtfHalfPoints 34 $Scale)) +
+            (ConvertTo-RtfEscapedText -Text $headword) + '\b0'
         )
-        if (-not [string]::IsNullOrWhiteSpace($word) -and
-            $word -ne $headword) {
-            [void]$builder.Append(
-                ('\b0{0}\fs{1}\cf8  {2}  ' -f
-                    $headwordFont,
-                    (Get-ScaledRtfHalfPoints 22 $Scale),
-                    (ConvertTo-RtfEscapedText -Text '→')) +
-                (ConvertTo-RtfEscapedText -Text $word)
-            )
-        }
         if (-not [string]::IsNullOrWhiteSpace($phonetic)) {
+            $pronunciationText = if ($isJapanese -and $phonetic -match '[\u3040-\u30ff\u3400-\u9fff]') {
+                $phonetic.Trim('/')
+            } else {
+                '/' + $phonetic.Trim('/') + '/'
+            }
             [void]$builder.Append(
-                ('\b0\f0\fs{0}\cf8  /{1}/' -f
-                    (Get-ScaledRtfHalfPoints 23 $Scale),
-                    (ConvertTo-RtfEscapedText -Text $phonetic.Trim('/')))
+                ('\cf8\f0\fs{0}  {1}' -f
+                    (Get-ScaledRtfHalfPoints 22 $Scale),
+                    (ConvertTo-RtfEscapedText -Text $pronunciationText))
             )
         }
-        [void]$builder.Append('\b0\par')
+        if (-not [string]::IsNullOrWhiteSpace($word) -and $word -ne $headword) {
+            [void]$builder.Append(
+                ('\cf7\f3\fs{0}  {1}' -f
+                    (Get-ScaledRtfHalfPoints 19 $Scale),
+                    (ConvertTo-RtfEscapedText -Text $word))
+            )
+        }
+        [void]$builder.Append('\par')
 
         $tags = @(Get-DictionaryPartOfSpeechTags -Text $partOfSpeech)
         if ($tags.Count -gt 0 -or
             -not [string]::IsNullOrWhiteSpace($dictionarySource)) {
             $tagAnchor = [string][char](0xE000 + [Math]::Min($tagRowIndex, 0x00FF))
             $tagAnchorRtf = ConvertTo-RtfEscapedText -Text $tagAnchor
-            $tagLineTwips = [int][Math]::Ceiling(28 * $Scale * 20)
+            $tagLineTwips = -[int][Math]::Ceiling([Math]::Max(16, 19 * $Scale) * 20)
             [void]$builder.Append(
                 ('\pard\sb0\sa20\sl{0}\slmult0\f0\fs{1}\cf17\highlight0 {{\fs2\cf17 {2}}}\par' -f
                     $tagLineTwips,
@@ -1136,11 +1163,10 @@ function ConvertTo-WordCardRtf {
             }
             if ($contextMeanings.Count -gt 0) {
                 [void]$builder.Append(
-                    ('\pard\li40\sb75\sa90\f1\fs{0}\cf3\b {1}\b0  \f0\fs{2}\cf1 {3}\par' -f
-                        (Get-ScaledRtfHalfPoints 16 $Scale),
-                        (ConvertTo-RtfEscapedText -Text '语境译义'),
-                        (Get-ScaledRtfHalfPoints 19 $Scale),
-                        (ConvertTo-RtfEscapedText -Text ($contextMeanings -join '；')))
+                    ('\pard\li120\ri60\sb90\sa115\f0\fs{0}\cf8 {1}\b  {2}\b0\par' -f
+                (Get-ScaledRtfHalfPoints 17 $Scale),
+                (ConvertTo-RtfEscapedText -Text '语境'),
+                (ConvertTo-RtfEscapedText -Text ($contextMeanings -join '；')))
                 )
             }
         }
@@ -1149,7 +1175,7 @@ function ConvertTo-WordCardRtf {
             $meaningText = Limit-DisplayText -Value $meaning -MaximumLength 4000
             if ([string]::IsNullOrWhiteSpace($meaningText)) { continue }
             if ($meaningIndex -gt 0) {
-                [void]$builder.Append('\pard\sb150\sa90\brdrb\brdrs\brdrw4\brdrcf5\par')
+                [void]$builder.Append('\pard\fs2\sb35\sa35\brdrb\brdrs\brdrw4\brdrcf5\par')
             }
             $meaningLines = @($meaningText.Trim() -split '\r?\n')
             $lineIndex = 0
@@ -1189,12 +1215,24 @@ function ConvertTo-WordCardRtf {
                 if ($line -match '^(\d+(?:\.)?|[\u2460-\u2473])\s*(.*)$') {
                     $senseNumber = $Matches[1]
                     $senseLabel = $Matches[2]
+                    if (-not [regex]::IsMatch($senseNumber, '[\u2460-\u2473]')) {
+                        $senseNumber = $senseNumber.TrimEnd('.') + '.'
+                    }
+                    $senseColor = if ($isJapanese) { '\cf3' } else { '\cf19' }
+                    $senseSize = if ($isJapanese) { 19 } else { 20 }
+                    $senseAccent = if ($isJapanese) { '\f3\b' } else { '\f1\b' }
+                    $senseAccentReset = if ($isJapanese) { '\b0\f2' } else { '\b0\f0' }
                     [void]$builder.Append(
-                        ('\pard\li40\sb110\sa35\f1\fs{0}\cf1\b {1}  \b0\f0\fs{2}\cf15 {3}\par' -f
-                            (Get-ScaledRtfHalfPoints 20 $Scale),
-                            (ConvertTo-RtfEscapedText -Text $senseNumber),
-                            (Get-ScaledRtfHalfPoints 17 $Scale),
-                            (ConvertTo-RtfEscapedText -Text $senseLabel))
+                        ('\pard\li90\ri120\sb125\sa32{0}\fs{1}{2} {3}  ' -f
+                            $senseAccent,
+                            (Get-ScaledRtfHalfPoints $senseSize $Scale),
+                            $senseColor,
+                            (ConvertTo-RtfEscapedText -Text $senseNumber)) +
+                        ('{0}\fs{1}\cf1 {2}{3}\par' -f
+                            $senseAccentReset,
+                            (Get-ScaledRtfHalfPoints 16 $Scale),
+                            (ConvertTo-RtfEscapedText -Text $senseLabel),
+                            $(if ($isJapanese) { '\b0\f2' } else { '' }))
                     )
                     $previousKind = 'sense'
                     $japaneseExampleAwaitingTranslation = $false
@@ -1205,25 +1243,31 @@ function ConvertTo-WordCardRtf {
                         $phrase = $Matches[1]
                         $exampleText = $Matches[2]
                     }
+                    $exampleFont = if ($isJapanese -and $dictionarySource) { '\f2' } else { '\f0' }
+                    $exampleColor = if ($isJapanese -and $dictionarySource) { '\cf21' } else { '\cf13' }
                     [void]$builder.Append(
-                        ('\pard\li430\fi-220\sb30\sa15\f0\fs{0}\cf2 {1} ' -f
-                            (Get-ScaledRtfHalfPoints 19 $Scale),
+                        ('\pard\li300\ri100\fi-150\sb48\sa14{0}\fs{1}\cf2 {2} ' -f
+                            $exampleFont,
+                            (Get-ScaledRtfHalfPoints 17 $Scale),
                             (ConvertTo-RtfEscapedText -Text '•'))
                     )
                     if (-not [string]::IsNullOrWhiteSpace($phrase)) {
                         [void]$builder.Append(
-                            ('\f1\b\cf20  {0}  \b0\f0\cf1' -f
+                            ('\f1\b\cf19 {0} \b0\cf1 ' -f
                                 (ConvertTo-RtfEscapedText -Text $phrase))
                         )
                     }
                     [void]$builder.Append(
-                        ('\cf13 ' + (ConvertTo-RtfEscapedText -Text $exampleText) + '\par')
+                        ('{0}{1} {2}\par' -f
+                            $exampleFont,
+                            $exampleColor,
+                            (ConvertTo-RtfEscapedText -Text $exampleText))
                     )
                     $previousKind = 'example'
                 } elseif (Test-DictionarySectionLine -Text $line) {
                     [void]$builder.Append(
-                        ('\pard\li40\sb120\sa40\f1\fs{0}\cf18\b ' -f
-                            (Get-ScaledRtfHalfPoints 18 $Scale)) +
+                        ('\pard\li90\ri100\sb140\sa58\f1\fs{0}\cf3\b ' -f
+                            (Get-ScaledRtfHalfPoints 17 $Scale)) +
                         (ConvertTo-RtfEscapedText -Text $line) + '\b0\par'
                     )
                     $previousKind = 'section'
@@ -1235,16 +1279,16 @@ function ConvertTo-WordCardRtf {
                     )) {
                     if (-not $japaneseExampleAwaitingTranslation) {
                         [void]$builder.Append(
-                            ('\pard\li240\sb25\sa15\f0\fs{0}\cf21 {1}\par' -f
-                                (Get-ScaledRtfHalfPoints 19 $Scale),
+                            ('\pard\li210\ri100\sb42\sa14\f2\fs{0}\cf13 {1}\par' -f
+                                (Get-ScaledRtfHalfPoints 18 $Scale),
                                 (ConvertTo-RtfEscapedText -Text $line))
                         )
                         $previousKind = 'japanese-example'
                         $japaneseExampleAwaitingTranslation = $true
                     } else {
                         [void]$builder.Append(
-                            ('\pard\li430\sb0\sa55\f0\fs{0}\cf22 {1}\par' -f
-                                (Get-ScaledRtfHalfPoints 19 $Scale),
+                            ('\pard\li360\ri100\sb0\sa56\f0\fs{0}\cf22 {1}\par' -f
+                                (Get-ScaledRtfHalfPoints 17 $Scale),
                                 (ConvertTo-RtfEscapedText -Text $line))
                         )
                         $previousKind = 'japanese-example-translation'
@@ -1253,14 +1297,17 @@ function ConvertTo-WordCardRtf {
                 } elseif (Test-DictionaryCjkText -Text $line) {
                     $isDefinitionTranslation = $previousKind -eq 'definition'
                     $isExampleTranslation = $previousKind -eq 'example'
-                    $indent = if ($isExampleTranslation) { 430 } else { 180 }
-                    $color = if ($isExampleTranslation) { 13 } elseif ($isDefinitionTranslation) { 14 } else { 2 }
-                    $weight = if ($isDefinitionTranslation) { '\b' } else { '' }
-                    $weightReset = if ($isDefinitionTranslation) { '\b0' } else { '' }
+                    $indent = if ($isExampleTranslation) { 360 } else { 215 }
+                    $color = if ($isExampleTranslation) { 13 } elseif ($isDefinitionTranslation) { 1 } else { 2 }
+                    $weight = if ($isDefinitionTranslation -and -not $isJapanese) { '\b' } else { '' }
+                    $weightReset = if ($isDefinitionTranslation -and -not $isJapanese) { '\b0' } else { '' }
+                    $lineFont = if ($isJapanese) { '\f2' } else { '\f0' }
                     [void]$builder.Append(
-                        ('\pard\li{0}\sb0\sa30\f0\fs{1}\cf{2}{3} ' -f
+                        ('\pard\li{0}\ri110\sb0\sa{1}{2}\fs{3}\cf{4}{5} ' -f
                             $indent,
-                            (Get-ScaledRtfHalfPoints 19 $Scale),
+                            $(if ($isExampleTranslation) { 39 } else { 28 }),
+                            $lineFont,
+                            (Get-ScaledRtfHalfPoints $(if ($isExampleTranslation -or $isDefinitionTranslation) { 17 } else { 18 }) $Scale),
                             $color,
                             $weight) +
                         (ConvertTo-RtfEscapedText -Text $line) + $weightReset + '\par'
@@ -1273,10 +1320,17 @@ function ConvertTo-WordCardRtf {
                         $line.Length -le 140 -and
                         $line -match '(?:formal|informal|often passive|British English|American English|specialist|approving|disapproving|humorous| figurative| literary)'
                     )
+                    $isSenseDefinition = $previousKind -eq 'sense'
                     $color = if ($isMetadata) { 2 } else { 1 }
-                    $size = if ($isMetadata) { 17 } else { 19 }
+                    $size = if ($isMetadata -or $isSenseDefinition) { 17 } else { 18 }
+                    $lineIndent = if ($isSenseDefinition -or $previousKind -eq 'metadata') { 215 } else { 110 }
+                    $definitionFont = if ($isJapanese) { '\f2' } else { '\f0' }
                     [void]$builder.Append(
-                        ('\pard\li180\sb15\sa30\f0\fs{0}\cf{1} ' -f
+                        ('\pard\li{0}\ri110\sb{1}\sa{2}{3}\fs{4}\cf{5} ' -f
+                            $lineIndent,
+                            $(if ($isSenseDefinition) { 23 } else { 50 }),
+                            $(if ($isSenseDefinition) { 28 } else { 42 }),
+                            $definitionFont,
                             (Get-ScaledRtfHalfPoints $size $Scale),
                             $color) +
                         (ConvertTo-RtfEscapedText -Text $line) + '\par'
@@ -1290,12 +1344,14 @@ function ConvertTo-WordCardRtf {
 
         if ([string]::IsNullOrWhiteSpace($dictionarySource) -and
             -not [string]::IsNullOrWhiteSpace($definitionEn)) {
+            $fallbackDefinitionFont = if ($isJapanese) { '\f2' } else { '\f4' }
             [void]$builder.Append(
-                ('\pard\li40\sb100\sa35\f1\fs{0}\cf18\b {1}\b0\par' -f
-                    (Get-ScaledRtfHalfPoints 16 $Scale),
-                    (ConvertTo-RtfEscapedText -Text '英文释义')) +
-                ('\pard\li180\sb0\sa30\f0\fs{0}\cf1 {1}\par' -f
-                    (Get-ScaledRtfHalfPoints 19 $Scale),
+                ('\pard\li90\ri110\sb165\sa55\f1\fs{0}\cf8\b {1}\b0\par' -f
+                    (Get-ScaledRtfHalfPoints 15 $Scale),
+                    (ConvertTo-RtfEscapedText -Text '释义')) +
+                ('\pard\li215\ri110\sb0\sa45{0}\fs{1}\cf1 {2}\par' -f
+                    $fallbackDefinitionFont,
+                    (Get-ScaledRtfHalfPoints 18 $Scale),
                     (ConvertTo-RtfEscapedText -Text $definitionEn.Trim()))
             )
         }
@@ -3398,24 +3454,14 @@ function Start-ResultDictionaryRefresh {
     if ($ResultState.LookupPending.ContainsKey($pendingKey)) {
         return $false
     }
-    $lookupUri = $null
-    if (-not [System.Uri]::TryCreate(
-        [string]$ResultState.LookupUrl,
-        [System.UriKind]::Absolute,
-        [ref]$lookupUri
-    ) -or $lookupUri.Scheme -notin @('http', 'https')) {
-        return $false
-    }
+    $lookupUri = $script:LookupUri
+    if ($null -eq $lookupUri) { return $false }
     $payload = [ordered]@{
         text           = $Query
         sourceLanguage = [string]$ResultState.SourceLanguage
         dictionaryOnly = $true
     } | ConvertTo-Json -Compress -Depth 4
-    $client = [System.Net.WebClient]::new()
-    $client.Encoding = $script:Utf8NoBom
-    $client.Proxy = $null
-    $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
-    $client.Headers['Accept'] = 'application/json'
+    $client = New-ResultLookupClient
     try {
         $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
     } catch {
@@ -3734,6 +3780,15 @@ function Complete-ResultLocalWordLookup {
         -EnableSpeech $true
 }
 
+function New-ResultLookupClient {
+    $client = [DshCapture.LookupClient]::new()
+    $client.Encoding = $script:Utf8NoBom
+    $client.Proxy = $null
+    $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
+    $client.Headers['Authorization'] = 'Bearer ' + $script:LookupSecret
+    return $client
+}
+
 function Start-ResultWordLookup {
     param(
         [hashtable]$ResultState,
@@ -3744,6 +3799,7 @@ function Start-ResultWordLookup {
 
     $queryText = ConvertTo-SafeSingleLineText -Value $Query -MaximumLength 300
     if ([string]::IsNullOrWhiteSpace($queryText)) { return $null }
+    Stop-ResultClipboardLookup -Owner $ResultState.Id
     $lookupKey = ConvertTo-WordLookupKey -Text $queryText
     if ([string]::IsNullOrWhiteSpace($lookupKey)) {
         $ResultState.ActiveLookupKey = ''
@@ -3791,22 +3847,15 @@ function Start-ResultWordLookup {
         return $null
     }
 
-    $lookupUri = $null
-    if (-not [System.Uri]::TryCreate(
-        [string]$ResultState.LookupUrl,
-        [System.UriKind]::Absolute,
-        [ref]$lookupUri
-    ) -or $lookupUri.Scheme -notin @('http', 'https')) {
-        Write-Log -Level WARN -Message (
-            'Result lookup URL is not an absolute HTTP endpoint; using preloaded lookupWords fallback.'
-        )
+    $lookupUri = $script:LookupUri
+    if ($null -eq $lookupUri) {
         return Complete-ResultLocalWordLookup `
             -ResultState $ResultState -Query $queryText -Mode $Mode
     }
 
     $basePayload = [ordered]@{
         text           = $queryText
-        context        = Limit-DisplayText -Value $ResultState.OriginalBody.Text -MaximumLength 200000
+        context        = Limit-DisplayText -Value $ResultState.OriginalBody.Text -MaximumLength 20000
         sourceLanguage = [string]$ResultState.SourceLanguage
         provider       = [string]$ResultState.SelectedAnalysisProvider
         model          = [string]$ResultState.SelectedAnalysisModel
@@ -3838,11 +3887,7 @@ function Start-ResultWordLookup {
             }
         }
         $payload = $payloadObject | ConvertTo-Json -Compress -Depth 4
-        $client = [System.Net.WebClient]::new()
-        $client.Encoding = $script:Utf8NoBom
-        $client.Proxy = $null
-        $client.Headers['Content-Type'] = 'application/json; charset=utf-8'
-        $client.Headers['Accept'] = 'application/json'
+        $client = New-ResultLookupClient
         try {
             $task = $client.UploadStringTaskAsync($lookupUri, 'POST', $payload)
         } catch {
@@ -5093,10 +5138,19 @@ function Show-SelectionOverlay {
     return $true
 }
 
+function Get-ResultClipboardSequence {
+    return [DshCapture.NativeMethods]::GetClipboardSequenceNumber()
+}
+
+function Read-ResultClipboardText {
+    return [System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::UnicodeText)
+}
+
 function Show-ResultBubble {
     param(
         [string]$Id,
-        [System.Drawing.Rectangle]$SelectionBounds
+        [System.Drawing.Rectangle]$SelectionBounds,
+        [string]$ClipboardText
     )
 
     if ($script:ResultWindows.ContainsKey($Id)) {
@@ -5502,7 +5556,7 @@ function Show-ResultBubble {
         [Math]::Max(8, $contentWidth - 248),
         50,
         240,
-        142
+        176
     )
     $interactionSettingsPanel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
     $interactionSettingsPanel.BackColor = $palette.Surface
@@ -5547,6 +5601,20 @@ function Show-ResultBubble {
     $selectionLookupToggle.TrackOnColor = $palette.Primary
     $selectionLookupToggle.Bounds = [System.Drawing.Rectangle]::new(182, 70, 44, 24)
     $interactionSettingsPanel.Controls.Add($selectionLookupToggle)
+
+    $clipboardLookupLabel = [System.Windows.Forms.Label]::new()
+    $clipboardLookupLabel.Text = '剪贴板查词'
+    $clipboardLookupLabel.ForeColor = $palette.Text
+    $clipboardLookupLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $clipboardLookupLabel.Bounds = [System.Drawing.Rectangle]::new(12, 146, 130, 24)
+    $interactionSettingsPanel.Controls.Add($clipboardLookupLabel)
+    $clipboardLookupToggle = [DshCapture.ResultToggleSwitch]::new()
+    $clipboardLookupToggle.Name = 'ResultClipboardLookupToggle'
+    $clipboardLookupToggle.Text = '剪贴板查词开关'
+    $clipboardLookupToggle.AccessibleName = '剪贴板查词'
+    $clipboardLookupToggle.TrackOnColor = $palette.Primary
+    $clipboardLookupToggle.Bounds = [System.Drawing.Rectangle]::new(182, 146, 44, 24)
+    $interactionSettingsPanel.Controls.Add($clipboardLookupToggle)
 
     $fontScaleLabel = [System.Windows.Forms.Label]::new()
     $fontScaleLabel.Text = '字号'
@@ -5749,6 +5817,8 @@ function Show-ResultBubble {
         FontScale          = [int]$script:ResultFontScale
         HoverLookupEnabled = [bool]$script:HoverLookupEnabled
         SelectionLookupEnabled = [bool]$script:SelectionLookupEnabled
+        ClipboardLookupEnabled = $false
+        ClipboardSequence = $null
         SyncingInteractionSettings = $false
         Header             = $header
         SettingsPanel      = $interactionSettingsPanel
@@ -5772,6 +5842,8 @@ function Show-ResultBubble {
         CloseButton        = $closeButton
         HoverToggle        = $hoverLookupToggle
         SelectionToggle    = $selectionLookupToggle
+        ClipboardToggle    = $clipboardLookupToggle
+        ClipboardLookupLabel = $clipboardLookupLabel
         FontScaleLabel     = $fontScaleValueLabel
         FontDecrease       = $fontDecreaseButton
         FontIncrease       = $fontIncreaseButton
@@ -5907,6 +5979,14 @@ function Show-ResultBubble {
         if ($state.SettingsPanel.Visible) {
             $state.SettingsPanel.BringToFront()
         }
+    }.GetNewClosure())
+
+    $clipboardLookupToggle.Add_CheckedChanged({
+        param($sender, $eventArgs)
+        if ($state.SyncingInteractionSettings) { return }
+        $state.ClipboardLookupEnabled = [bool]$sender.Checked
+        $state.ClipboardSequence = if ($sender.Checked) { Get-ResultClipboardSequence } else { $null }
+        Stop-ResultClipboardLookup -Owner $state.Id
     }.GetNewClosure())
 
     $hoverLookupToggle.Add_CheckedChanged({
@@ -6511,6 +6591,8 @@ function Show-ResultBubble {
     $form.Add_FormClosed({
         param($sender, $eventArgs)
         try {
+            $state.ClipboardLookupEnabled = $false
+            Stop-ResultClipboardLookup -Owner $state.Id
             Cancel-ResultWordLookups -ResultState $state
             Write-ProtocolEvent -Payload ([ordered]@{
                 type = 'result-window-closed'
@@ -7267,6 +7349,74 @@ function Process-CaptureRequest {
     Show-SelectionOverlay -RequestedId $requestedId | Out-Null
 }
 
+function Test-ResultClipboardText {
+    param([string]$Text, [string]$LastText = '')
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    $text = $Text.Trim()
+    if ($text.Length -gt 64 -or $text -match '[\x00-\x1f\x7f]' -or $text -eq $LastText) { return $false }
+    if ($text -match '[\./@\\]|^(?:https?://|www\.|mailto:)') { return $false }
+    $letters = 0
+    foreach ($character in $text.ToCharArray()) {
+        if ([char]::IsLetter($character)) { $letters++ }
+        elseif (-not [char]::IsDigit($character) -and $character -ne ' ' -and $character -ne '-' -and $character -ne "'") { return $false }
+    }
+    return ($letters -gt 0 -and $text -match '[\p{L}\p{M}]')
+}
+
+function Stop-ResultClipboardLookup {
+    param([string]$Owner = '')
+    foreach ($key in @($script:ClipboardPending.Keys)) {
+        if ($Owner -and $Owner -ne $key) { continue }
+        $request = $script:ClipboardPending[$key]
+        $script:ClipboardPending.Remove($key)
+        if (-not $request.Task.IsCompleted) { $request.Client.CancelAsync() }
+        $request.Client.Dispose()
+    }
+}
+
+function Invoke-ResultClipboardHousekeeping {
+    foreach ($window in @($script:ResultWindows.Values)) {
+        if ($window.IsDisposed -or -not $window.Visible) { continue }
+        $state = $window.Tag
+        if (-not $state.ClipboardLookupEnabled) { continue }
+        $id = $state.Id
+        $sequence = Get-ResultClipboardSequence
+        try {
+            if ($sequence -ne $state.ClipboardSequence) {
+                try { $text = Read-ResultClipboardText } catch { continue }
+                if ($sequence -ne (Get-ResultClipboardSequence)) { continue }
+                $state.ClipboardSequence = $sequence
+                Stop-ResultClipboardLookup -Owner $id
+                if (-not (Test-ResultClipboardText -Text $text)) { continue }
+                $text = $text.Trim()
+                $language = if ($text -match '[\u3040-\u30ff]') { 'ja' }
+                    elseif ($text -match '[\uac00-\ud7af]') { 'ko' }
+                    elseif ($text -match '[\u3400-\u9fff]') { 'zh' } else { 'en' }
+                $state.ActiveLookupKey = ''
+                $payload = @{text=$text; sourceLanguage=$language; dictionaryOnly=$true} | ConvertTo-Json -Compress
+                $client = New-ResultLookupClient
+                try { $task = $client.UploadStringTaskAsync($script:LookupUri, 'POST', $payload) }
+                catch { $client.Dispose(); throw }
+                $script:ClipboardPending[$id] = @{Client=$client; Task=$task; Text=$text}
+            }
+            $pending = $script:ClipboardPending[$id]
+            if ($null -eq $pending -or -not $pending.Task.IsCompleted) { continue }
+            $text = $pending.Text
+            $result = $pending.Task.GetAwaiter().GetResult() | ConvertFrom-Json
+            Stop-ResultClipboardLookup -Owner $id
+            if (-not $result.ok -or -not $result.dictionaryOnly) { throw 'Lookup failed' }
+            if ($result.state -eq 'dictionary') {
+                [void](Show-ResultWordLookupEntry -ResultState $state -Entry $result.word -Query $text -Mode 'clipboard' -SkipLog)
+            } else {
+                [void](Show-ResultWordLookupNotice -ResultState $state -Query $text -BodyText ('本地词典未收录“{0}”。' -f $text) -SummaryText '未收录')
+            }
+        } catch {
+            Stop-ResultClipboardLookup -Owner $id
+            [void](Show-ResultWordLookupNotice -ResultState $state -Query '' -BodyText '本地查词暂不可用，请稍后重新复制。' -SummaryText '本地查词失败')
+        }
+    }
+}
+
 function Invoke-Housekeeping {
     if ($script:ShuttingDown) {
         return
@@ -7283,6 +7433,7 @@ function Invoke-Housekeeping {
     }
     Process-CaptureRequest
     Poll-PendingResults
+    Invoke-ResultClipboardHousekeeping
 }
 
 function Request-Shutdown {
@@ -7297,6 +7448,7 @@ function Request-Shutdown {
     try {
         Close-SelectionOverlay
         Close-AllResultBubbles
+        Stop-ResultClipboardLookup
 
         if ($null -ne $script:HousekeepingTimer) {
             $script:HousekeepingTimer.Stop()
@@ -7340,8 +7492,20 @@ using System.Windows.Forms;
 
 namespace DshCapture
 {
+    public sealed class LookupClient : System.Net.WebClient
+    {
+        protected override System.Net.WebRequest GetWebRequest(Uri address)
+        {
+            var request = (System.Net.HttpWebRequest)base.GetWebRequest(address);
+            request.AllowAutoRedirect = false;
+            return request;
+        }
+    }
+
     public static class NativeMethods
     {
+        [DllImport("user32.dll")]
+        public static extern uint GetClipboardSequenceNumber();
         private const int SM_XVIRTUALSCREEN = 76;
         private const int SM_YVIRTUALSCREEN = 77;
         private const int SM_CXVIRTUALSCREEN = 78;
